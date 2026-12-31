@@ -22,7 +22,7 @@ Core capabilities:
 
 ### Option A: Download prebuilt Apple Silicon binary
 
-From Hugging Face:
+From Hugging Face ([`modrun/river`](https://huggingface.co/modrun/river)):
 
 ```bash
 hf download modrun/river --local-dir ./river-v0.2.0
