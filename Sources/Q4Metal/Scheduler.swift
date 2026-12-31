@@ -48,14 +48,12 @@ public final class BatchRequest: @unchecked Sendable {
     }
 }
 
-/// Adaptive Iteration-Level Continuous Batching Scheduler for Q4Metal.
-/// - **Solo mode (1 active request, no waiting queue):** Automatically runs **MTP speculative decoding**
-///   (~210+ tok/s on M5 Max!) when MTP weights are loaded.
-/// - **Multi-request mode (2..maxSlots concurrent requests, e.g. user sends a 2nd prompt mid-stream):**
-///   Seamlessly switches on the very next step to **continuous batching** via `forwardBatch` (~293 agg tok/s),
-///   interleaving chunked prefills (`prefillChunkSize`) so streaming requests never stall!
+/// Adaptive Iteration-Level Continuous Batching Scheduler for river (supports both Qwen4 and Muse Glimmer 1.5).
+/// - **Qwen4 Solo mode:** Automatically runs lossless All-GPU Chained Q8-MTP speculative decoding when MTP weights are loaded.
+/// - **Multi-request mode (Qwen4 & Muse Glimmer 1.5):** Seamlessly runs continuous batching via `forwardBatch` across active slots,
+///   interleaving chunked prefills (`prefillChunkSize`) and prefix prompt caching so streaming clients never stall.
 public final class ContinuousBatchScheduler: @unchecked Sendable {
-    public let model: Qwen4Model
+    public let riverModel: RiverModel
     public let tokenizer: Qwen4Tokenizer
     public let maxSlots: Int
     public let maxSeqLen: Int
@@ -65,18 +63,37 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
     public let usePrefixCache: Bool
     public let mtpDraftCount: Int
 
+    public var modelFamily: ModelFamily { riverModel.family }
+
     private let condition = NSCondition()
     private var pendingQueue: [BatchRequest] = []
     private var activeCount: Int = 0
     private var stopped: Bool = false
     private var workerThread: Thread?
 
+    private enum BackendState {
+        case qwen4(
+            model: Qwen4Model,
+            caches: [Qwen4Cache],
+            prefixCaches: [Qwen4PrefixEntry],
+            scratch: Qwen4Scratchpad,
+            drafter: MTPDrafter?,
+            verifyCapture: Qwen4VerifyStateCapture?
+        )
+        case museGlimmer(
+            model: MuseGlimmerModel,
+            caches: [MuseGlimmerCache],
+            prefixCaches: [MuseGlimmerPrefixEntry],
+            scratch: MuseGlimmerScratchpad,
+            draft: DFlash2Model?,
+            draftCaches: [DFlash2Cache],
+            draftScratch: DFlash2Scratchpad?,
+            draftBlockSize: Int
+        )
+    }
+
     // Owned exclusively by workerThread
-    private let caches: [Qwen4Cache]
-    private let slotPrefixCaches: [Qwen4PrefixEntry]
-    private let scratch: Qwen4Scratchpad
-    private let drafter: MTPDrafter?
-    private let verifyCapture: Qwen4VerifyStateCapture?
+    private let backend: BackendState
 
     private enum SlotPhase {
         case prefilling(offset: Int)
@@ -96,6 +113,8 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
         var mtpDrafted: Int = 0
         var mtpAccepted: Int = 0
         var mtpSyncedPos: Int = -1
+        var dflashSyncedPos: Int = -1
+        var dflashPendingCtx: Int = 0
         var adaptiveMTP = AdaptiveMTPController()
 
         init(slotIndex: Int, request: BatchRequest) {
@@ -106,7 +125,7 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
         }
     }
 
-    public init(
+    public convenience init(
         model: Qwen4Model,
         tokenizer: Qwen4Tokenizer,
         maxSlots: Int = 4,
@@ -117,39 +136,116 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
         usePrefixCache: Bool = true,
         mtpDraftCount: Int = 3
     ) throws {
+        try self.init(
+            riverModel: .qwen4(model),
+            tokenizer: tokenizer,
+            maxSlots: maxSlots,
+            maxSeqLen: maxSeqLen,
+            maxQueueDepth: maxQueueDepth,
+            prefillChunkSize: prefillChunkSize,
+            useSoloMTP: useSoloMTP,
+            usePrefixCache: usePrefixCache,
+            mtpDraftCount: mtpDraftCount
+        )
+    }
+
+    public init(
+        riverModel: RiverModel,
+        tokenizer: Qwen4Tokenizer,
+        maxSlots: Int = 4,
+        maxSeqLen: Int = 8192,
+        maxQueueDepth: Int = 64,
+        prefillChunkSize: Int = 512,
+        useSoloMTP: Bool = true,
+        usePrefixCache: Bool = true,
+        mtpDraftCount: Int = 3,
+        dflashDraft: DFlash2Model? = nil,
+        dflashBlockSize: Int = 8
+    ) throws {
         let clampedSlots = max(1, min(maxSlots, 8))
-        self.model = model
+        let chunk = max(64, prefillChunkSize)
+        self.riverModel = riverModel
         self.tokenizer = tokenizer
         self.maxSlots = clampedSlots
         self.maxSeqLen = maxSeqLen
         self.maxQueueDepth = maxQueueDepth
-        self.prefillChunkSize = max(64, prefillChunkSize)
-        self.useSoloMTP = useSoloMTP && (model.mtpWeights != nil)
+        self.prefillChunkSize = chunk
         self.usePrefixCache = usePrefixCache
         self.mtpDraftCount = max(1, min(mtpDraftCount, 4))
 
-        var slotCaches: [Qwen4Cache] = []
-        var prefixCaches: [Qwen4PrefixEntry] = []
-        slotCaches.reserveCapacity(clampedSlots)
-        prefixCaches.reserveCapacity(clampedSlots)
-        for _ in 0..<clampedSlots {
-            slotCaches.append(try Qwen4Cache(ctx: model.ctx, config: model.config, maxSeqLen: maxSeqLen))
-            prefixCaches.append(try Qwen4PrefixEntry(ctx: model.ctx, config: model.config))
-        }
-        self.caches = slotCaches
-        self.slotPrefixCaches = prefixCaches
-        self.scratch = try Qwen4Scratchpad(
-            ctx: model.ctx,
-            config: model.config,
-            maxBatch: max(self.prefillChunkSize, clampedSlots),
-            maxSeqLen: maxSeqLen
-        )
-        if self.useSoloMTP {
-            self.drafter = try MTPDrafter(model: model, maxPrefillBatch: self.prefillChunkSize)
-            self.verifyCapture = try Qwen4VerifyStateCapture(ctx: model.ctx, config: model.config, maxSteps: 5)
-        } else {
-            self.drafter = nil
-            self.verifyCapture = nil
+        switch riverModel {
+        case .qwen4(let model):
+            let soloMTP = useSoloMTP && (model.mtpWeights != nil)
+            self.useSoloMTP = soloMTP
+            var slotCaches: [Qwen4Cache] = []
+            var prefixCaches: [Qwen4PrefixEntry] = []
+            slotCaches.reserveCapacity(clampedSlots)
+            prefixCaches.reserveCapacity(clampedSlots)
+            for _ in 0..<clampedSlots {
+                slotCaches.append(try Qwen4Cache(ctx: model.ctx, config: model.config, maxSeqLen: maxSeqLen))
+                prefixCaches.append(try Qwen4PrefixEntry(ctx: model.ctx, config: model.config))
+            }
+            let scratch = try Qwen4Scratchpad(
+                ctx: model.ctx,
+                config: model.config,
+                maxBatch: max(chunk, clampedSlots),
+                maxSeqLen: maxSeqLen
+            )
+            let drafter: MTPDrafter?
+            let verifyCapture: Qwen4VerifyStateCapture?
+            if soloMTP {
+                drafter = try MTPDrafter(model: model, maxPrefillBatch: chunk)
+                verifyCapture = try Qwen4VerifyStateCapture(ctx: model.ctx, config: model.config, maxSteps: 5)
+            } else {
+                drafter = nil
+                verifyCapture = nil
+            }
+            self.backend = .qwen4(
+                model: model,
+                caches: slotCaches,
+                prefixCaches: prefixCaches,
+                scratch: scratch,
+                drafter: drafter,
+                verifyCapture: verifyCapture
+            )
+        case .museGlimmer(let model):
+            if let d = dflashDraft {
+                try d.validateCompatibility(with: model)
+            }
+            let soloDFlash = useSoloMTP && (dflashDraft != nil)
+            self.useSoloMTP = soloDFlash
+            let bs = max(2, min(dflashBlockSize, 16))
+            var slotCaches: [MuseGlimmerCache] = []
+            var prefixCaches: [MuseGlimmerPrefixEntry] = []
+            var dCaches: [DFlash2Cache] = []
+            slotCaches.reserveCapacity(clampedSlots)
+            prefixCaches.reserveCapacity(clampedSlots)
+            for _ in 0..<clampedSlots {
+                slotCaches.append(try MuseGlimmerCache(ctx: model.ctx, config: model.config, maxSeqLen: maxSeqLen, prefillMargin: max(chunk, bs)))
+                prefixCaches.append(MuseGlimmerPrefixEntry(ctx: model.ctx, config: model.config))
+                if let d = dflashDraft, soloDFlash {
+                    dCaches.append(try DFlash2Cache(ctx: model.ctx, config: d.config, maxSeqLen: maxSeqLen))
+                }
+            }
+            let scratch = try MuseGlimmerScratchpad(
+                ctx: model.ctx,
+                config: model.config,
+                maxBatch: max(chunk, max(clampedSlots, bs)),
+                maxLogitsBatch: max(16, max(clampedSlots, bs))
+            )
+            let dScratch: DFlash2Scratchpad? = (soloDFlash && dflashDraft != nil)
+                ? try DFlash2Scratchpad(ctx: model.ctx, config: dflashDraft!.config, maxBlock: bs, maxCtxChunk: chunk)
+                : nil
+            self.backend = .museGlimmer(
+                model: model,
+                caches: slotCaches,
+                prefixCaches: prefixCaches,
+                scratch: scratch,
+                draft: soloDFlash ? dflashDraft : nil,
+                draftCaches: dCaches,
+                draftScratch: dScratch,
+                draftBlockSize: bs
+            )
         }
 
         let thread = Thread { [weak self] in
@@ -182,7 +278,7 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
         guard request.promptTokens.count < maxSeqLen else {
             throw SchedulerError.invalidPrompt("Prompt length (\(request.promptTokens.count)) exceeds max context (\(maxSeqLen))")
         }
-        let vocab = Int32(model.config.vocabSize)
+        let vocab = Int32(riverModel.vocabSize)
         guard request.promptTokens.allSatisfy({ $0 >= 0 && $0 < vocab }) else {
             throw SchedulerError.invalidPrompt("Prompt contains out-of-range token ID")
         }
@@ -211,6 +307,31 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
     // MARK: - Dedicated GPU Iteration Loop
 
     private func runLoop() {
+        switch backend {
+        case .qwen4(let model, let caches, let slotPrefixCaches, let scratch, let drafter, let verifyCapture):
+            runQwen4Loop(model: model, caches: caches, slotPrefixCaches: slotPrefixCaches, scratch: scratch, drafter: drafter, verifyCapture: verifyCapture)
+        case .museGlimmer(let model, let caches, let slotPrefixCaches, let scratch, let draft, let draftCaches, let draftScratch, let draftBlockSize):
+            runMuseGlimmerLoop(
+                model: model,
+                caches: caches,
+                slotPrefixCaches: slotPrefixCaches,
+                scratch: scratch,
+                draft: draft,
+                draftCaches: draftCaches,
+                draftScratch: draftScratch,
+                draftBlockSize: draftBlockSize
+            )
+        }
+    }
+
+    private func runQwen4Loop(
+        model: Qwen4Model,
+        caches: [Qwen4Cache],
+        slotPrefixCaches: [Qwen4PrefixEntry],
+        scratch: Qwen4Scratchpad,
+        drafter: MTPDrafter?,
+        verifyCapture: Qwen4VerifyStateCapture?
+    ) {
         var freeSlotIndices: [Int] = Array((0..<maxSlots).reversed())
         var activeSlots: [ActiveSlot] = []
         let V = model.config.vocabSize
@@ -236,8 +357,6 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
                 )
                 slot.request.onFinish(.success(stats))
             }
-            // Keep KV/prefix intact on slot reuse ONLY when prefix cache is enabled and request succeeded;
-            // immediately scrub KV/GDN/conv state on error or when multi-tenant isolation (--no-prefix-cache) is active.
             if error != nil || !usePrefixCache {
                 slotPrefixCaches[slot.slotIndex].tokens = []
                 caches[slot.slotIndex].reset()
@@ -254,7 +373,6 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
         }
 
         while true {
-            // 1. Admit queued requests into free slots (or sleep until work arrives)
             condition.lock()
             while activeSlots.isEmpty && pendingQueue.isEmpty && !stopped {
                 condition.wait()
@@ -265,7 +383,6 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
             }
             while !freeSlotIndices.isEmpty && !pendingQueue.isEmpty {
                 let req = pendingQueue.removeFirst()
-                // Prefix-aware slot selection (when enabled): pick a free slot whose cached prefix matches req.promptTokens
                 let idx: Int
                 var startOffset = 0
                 if usePrefixCache,
@@ -291,7 +408,6 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
             activeCount = activeSlots.count
             condition.unlock()
 
-            // 2. Chunked Prefill: advance ONE prefilling slot by at most `prefillChunkSize` tokens per iteration
             if let prefillIdx = activeSlots.firstIndex(where: {
                 if case .prefilling = $0.phase { return true } else { return false }
             }) {
@@ -345,9 +461,6 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
                 }
             }
 
-            // 3. Adaptive Decode Step:
-            //    - Solo user (1 active slot, no queued requests, MTP synced): run lossless MTP speculative decoding (~210+ tok/s)!
-            //    - Multiple concurrent requests: run batched `forwardBatch` (~293 agg tok/s across all active slots)!
             if activeSlots.count == 1,
                queueEmpty,
                case .decoding(let nextTok) = activeSlots[0].phase,
@@ -473,7 +586,6 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
                     finishSlot(slot, error: error)
                 }
             } else {
-                // Continuous Batched Decode across ALL active `.decoding` slots (1..maxSlots)
                 var decodeSlots: [ActiveSlot] = []
                 var batchItems: [(token: Int32, cache: Qwen4Cache)] = []
                 for slot in activeSlots {
@@ -508,6 +620,291 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
                         let failedIds = Set(decodeSlots.map { ObjectIdentifier($0) })
                         activeSlots.removeAll { failedIds.contains(ObjectIdentifier($0)) }
                     }
+                }
+            }
+
+            condition.lock()
+            activeCount = activeSlots.count
+            condition.unlock()
+        }
+    }
+
+    private func runMuseGlimmerLoop(
+        model: MuseGlimmerModel,
+        caches: [MuseGlimmerCache],
+        slotPrefixCaches: [MuseGlimmerPrefixEntry],
+        scratch: MuseGlimmerScratchpad,
+        draft: DFlash2Model?,
+        draftCaches: [DFlash2Cache],
+        draftScratch: DFlash2Scratchpad?,
+        draftBlockSize: Int
+    ) {
+        var freeSlotIndices: [Int] = Array((0..<maxSlots).reversed())
+        var activeSlots: [ActiveSlot] = []
+        let V = model.config.vocabSize
+        let D = model.config.hiddenSize
+
+        func finishSlot(_ slot: ActiveSlot, error: Error? = nil) {
+            let tail = slot.utf8.flush()
+            if !tail.isEmpty && error == nil {
+                _ = slot.request.onToken(-1, tail)
+            }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let decodeSec = slot.decodeStartNs > 0 ? Double(now - slot.decodeStartNs) / 1e9 : 0
+            if let err = error {
+                slot.request.onFinish(.failure(err))
+            } else {
+                let stats = GenerationStats(
+                    promptTokens: slot.request.promptTokens.count,
+                    generatedTokens: slot.generated.count,
+                    prefillSeconds: slot.prefillSec,
+                    decodeSeconds: decodeSec,
+                    mtpDrafted: slot.mtpDrafted,
+                    mtpAccepted: slot.mtpAccepted
+                )
+                slot.request.onFinish(.success(stats))
+            }
+            if error != nil || !usePrefixCache {
+                slotPrefixCaches[slot.slotIndex].tokens = []
+                caches[slot.slotIndex].reset()
+            }
+            freeSlotIndices.append(slot.slotIndex)
+        }
+
+        func emitToken(_ tok: Int32, for slot: ActiveSlot) -> Bool {
+            if tokenizer.eosTokenIds.contains(tok) { return false }
+            slot.generated.append(tok)
+            let piece = slot.utf8.decode(tok, using: tokenizer)
+            let keepGoing = piece.isEmpty ? true : slot.request.onToken(tok, piece)
+            return keepGoing && slot.generated.count < slot.request.maxTokens
+        }
+
+        while true {
+            condition.lock()
+            while activeSlots.isEmpty && pendingQueue.isEmpty && !stopped {
+                condition.wait()
+            }
+            if stopped && activeSlots.isEmpty {
+                condition.unlock()
+                return
+            }
+            while !freeSlotIndices.isEmpty && !pendingQueue.isEmpty {
+                let req = pendingQueue.removeFirst()
+                let idx: Int
+                var startOffset = 0
+                if draft == nil, usePrefixCache,
+                   let matchPos = freeSlotIndices.firstIndex(where: { slotPrefixCaches[$0].matchesPrefix(of: req.promptTokens) }) {
+                    idx = freeSlotIndices.remove(at: matchPos)
+                    slotPrefixCaches[idx].restore(into: caches[idx], commandQueue: model.ctx.commandQueue)
+                    startOffset = slotPrefixCaches[idx].tokens.count
+                } else {
+                    idx = freeSlotIndices.removeLast()
+                    slotPrefixCaches[idx].tokens = []
+                    caches[idx].reset()
+                    if idx < draftCaches.count {
+                        let P = req.promptTokens.count
+                        let keepTail = draftCaches[idx].isRing ? draftCaches[idx].capacity : P
+                        draftCaches[idx].reset(startOffset: max(0, P - keepTail))
+                    }
+                }
+                let slot = ActiveSlot(slotIndex: idx, request: req)
+                slot.phase = .prefilling(offset: startOffset)
+                slot.prefillStartNs = DispatchTime.now().uptimeNanoseconds
+                activeSlots.append(slot)
+            }
+            let queueEmpty = pendingQueue.isEmpty
+            activeCount = activeSlots.count
+            condition.unlock()
+
+            // Chunked Prefill (with optional DFlash-2 tail tap ingestion)
+            if let prefillIdx = activeSlots.firstIndex(where: {
+                if case .prefilling = $0.phase { return true } else { return false }
+            }) {
+                let slot = activeSlots[prefillIdx]
+                if case .prefilling(let offset) = slot.phase {
+                    let prompt = slot.request.promptTokens
+                    let end = min(offset + prefillChunkSize, prompt.count)
+                    let chunk = Array(prompt[offset..<end])
+                    let cache = caches[slot.slotIndex]
+                    do {
+                        var tapped = false
+                        var tapStart = prompt.count
+                        // Only write into the shared `dScratch.tapBuffer` when this slot is the sole active request,
+                        // preventing any concurrent client's prefill from contaminating another client's deferred DFlash-2 taps.
+                        if activeSlots.count == 1,
+                           let d = draft, let dScratch = draftScratch, slot.slotIndex < draftCaches.count {
+                            let dc = draftCaches[slot.slotIndex]
+                            let keepTail = dc.isRing ? dc.capacity : prompt.count
+                            tapStart = max(0, prompt.count - keepTail)
+                            let expectedOffset = max(offset, tapStart)
+                            let contiguous = (dc.offset == expectedOffset)
+                            tapped = contiguous && (end > tapStart)
+                            try model.forward(
+                                tokens: chunk,
+                                cache: cache,
+                                scratch: scratch,
+                                allLogits: false,
+                                tapLayerIds: tapped ? d.config.targetLayerIds : nil,
+                                tapOut: tapped ? dScratch.tapBuffer : nil
+                            )
+                            if tapped {
+                                let tapRowBytes = d.config.targetLayerIds.count * D * 2
+                                let sliceStart = max(0, tapStart - offset)
+                                let sliceCount = chunk.count - sliceStart
+                                try d.ingestContext(
+                                    tapBuffer: dScratch.tapBuffer,
+                                    tapOffsetBytes: sliceStart * tapRowBytes,
+                                    count: sliceCount,
+                                    cache: dc,
+                                    scratch: dScratch
+                                )
+                            }
+                        } else {
+                            try model.forward(tokens: chunk, cache: cache, scratch: scratch, allLogits: false)
+                        }
+
+                        if end < prompt.count {
+                            slot.phase = .prefilling(offset: end)
+                        } else {
+                            let now = DispatchTime.now().uptimeNanoseconds
+                            slot.prefillSec = Double(now - slot.prefillStartNs) / 1e9
+                            slot.decodeStartNs = now
+                            if activeSlots.count == 1, draft != nil, slot.slotIndex < draftCaches.count,
+                               draftCaches[slot.slotIndex].offset == cache.position {
+                                slot.dflashSyncedPos = cache.position
+                                slot.dflashPendingCtx = 0
+                            } else {
+                                slot.dflashSyncedPos = -1
+                                slot.dflashPendingCtx = 0
+                            }
+                            if draft == nil && usePrefixCache && prompt.count >= 8 {
+                                slotPrefixCaches[slot.slotIndex].save(tokens: prompt, from: cache, commandQueue: model.ctx.commandQueue)
+                            }
+                            let logitsPtr = scratch.logits.contents().bindMemory(to: Float16.self, capacity: V)
+                            let firstTok = slot.sampler.sample(logitsPtr: logitsPtr, vocabSize: V, params: slot.request.sampling, recentTokens: slot.generated)
+                            if !emitToken(firstTok, for: slot) || cache.position + 1 >= maxSeqLen {
+                                activeSlots.remove(at: prefillIdx)
+                                finishSlot(slot)
+                            } else {
+                                slot.phase = .decoding(nextToken: firstTok)
+                            }
+                        }
+                    } catch {
+                        activeSlots.remove(at: prefillIdx)
+                        finishSlot(slot, error: error)
+                    }
+                }
+            }
+
+            // Solo DFlash-2 speculative decoding when 1 active client + queue empty + draft synced
+            if activeSlots.count == 1,
+               queueEmpty,
+               case .decoding(let anchor) = activeSlots[0].phase,
+               let d = draft,
+               let dScratch = draftScratch,
+               activeSlots[0].slotIndex < draftCaches.count,
+               activeSlots[0].dflashSyncedPos == caches[activeSlots[0].slotIndex].position,
+               caches[activeSlots[0].slotIndex].position + draftBlockSize + 2 < maxSeqLen {
+
+                let slot = activeSlots[0]
+                let cache = caches[slot.slotIndex]
+                let dc = draftCaches[slot.slotIndex]
+                let bs = min(draftBlockSize, slot.request.maxTokens - slot.generated.count + 1)
+
+                if bs >= 2 {
+                    do {
+                        let proposal = try d.propose(
+                            anchorToken: anchor,
+                            blockSize: bs,
+                            pendingTapBuffer: slot.dflashPendingCtx > 0 ? dScratch.tapBuffer : nil,
+                            pendingCtxCount: slot.dflashPendingCtx,
+                            target: model,
+                            cache: dc,
+                            scratch: dScratch,
+                            temperature: slot.request.sampling.temperature,
+                            sampler: slot.sampler
+                        )
+                        slot.mtpDrafted += proposal.draftTokens.count
+
+                        let startPos = cache.position
+                        let verifyBatch = [anchor] + proposal.draftTokens
+                        try model.forward(
+                            tokens: verifyBatch,
+                            cache: cache,
+                            scratch: scratch,
+                            allLogits: true,
+                            tapLayerIds: d.config.targetLayerIds,
+                            tapOut: dScratch.tapBuffer
+                        )
+                        let logitsPtr = scratch.logits.contents().bindMemory(to: Float16.self, capacity: bs * V)
+                        let (accepted, bonus) = DFlash2Verify.verify(
+                            proposal: proposal,
+                            targetLogitsPtr: logitsPtr,
+                            vocabSize: V,
+                            sampling: slot.request.sampling,
+                            recentTokens: slot.generated,
+                            sampler: slot.sampler
+                        )
+                        slot.mtpAccepted += accepted
+                        cache.position = startPos + accepted + 1
+                        slot.dflashSyncedPos = cache.position
+                        slot.dflashPendingCtx = accepted + 1
+
+                        var doneSlot = false
+                        for j in 0..<accepted {
+                            if !emitToken(proposal.draftTokens[j], for: slot) { doneSlot = true; break }
+                        }
+                        if doneSlot || !emitToken(bonus, for: slot) || cache.position + 1 >= maxSeqLen {
+                            activeSlots.remove(at: 0)
+                            finishSlot(slot)
+                        } else {
+                            slot.phase = .decoding(nextToken: bonus)
+                        }
+                    } catch {
+                        activeSlots.remove(at: 0)
+                        finishSlot(slot, error: error)
+                    }
+                    condition.lock()
+                    activeCount = activeSlots.count
+                    condition.unlock()
+                    continue
+                }
+            }
+
+            // Continuous Batched Decode across ALL active decoding slots
+            var decodeSlots: [ActiveSlot] = []
+            var batchItems: [(token: Int32, cache: MuseGlimmerCache)] = []
+            for slot in activeSlots {
+                if case .decoding(let tok) = slot.phase {
+                    decodeSlots.append(slot)
+                    batchItems.append((token: tok, cache: caches[slot.slotIndex]))
+                }
+            }
+
+            if !decodeSlots.isEmpty {
+                do {
+                    try model.forwardBatch(items: batchItems, scratch: scratch)
+                    let allLogits = scratch.logits.contents().bindMemory(to: Float16.self, capacity: decodeSlots.count * V)
+
+                    var finishedIds = Set<ObjectIdentifier>()
+                    for (bIdx, slot) in decodeSlots.enumerated() {
+                        let rowPtr = allLogits.advanced(by: bIdx * V)
+                        let nextTok = slot.sampler.sample(logitsPtr: rowPtr, vocabSize: V, params: slot.request.sampling, recentTokens: slot.generated)
+
+                        if !emitToken(nextTok, for: slot) || caches[slot.slotIndex].position + 1 >= maxSeqLen {
+                            finishedIds.insert(ObjectIdentifier(slot))
+                            finishSlot(slot)
+                        } else {
+                            slot.phase = .decoding(nextToken: nextTok)
+                        }
+                    }
+                    if !finishedIds.isEmpty {
+                        activeSlots.removeAll { finishedIds.contains(ObjectIdentifier($0)) }
+                    }
+                } catch {
+                    for slot in decodeSlots { finishSlot(slot, error: error) }
+                    let failedIds = Set(decodeSlots.map { ObjectIdentifier($0) })
+                    activeSlots.removeAll { failedIds.contains(ObjectIdentifier($0)) }
                 }
             }
 

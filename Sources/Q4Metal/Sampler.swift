@@ -18,6 +18,23 @@ public struct SamplingParams: Sendable {
         seed: nil
     )
 
+    /// Meta's official Muse Glimmer 1.5 generation_config defaults (`temp=1.0, top_p=0.95, top_k=64`).
+    public static let museGlimmerDefault = SamplingParams(
+        temperature: 1.0,
+        topP: 0.95,
+        topK: 64,
+        repetitionPenalty: 1.0,
+        presencePenalty: 0.0,
+        seed: nil
+    )
+
+    public static func defaultParams(for family: ModelFamily) -> SamplingParams {
+        switch family {
+        case .qwen4: return .qwen4Default
+        case .museGlimmer: return .museGlimmerDefault
+        }
+    }
+
     public static let greedy = SamplingParams(
         temperature: 0.0,
         topP: 1.0,

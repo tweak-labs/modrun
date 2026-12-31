@@ -86,7 +86,7 @@ public final class Q4OpenAIServer: @unchecked Sendable {
     private static let maxHeaderBytes = 64 * 1024
     private static let maxRequestBytes = 16 * 1024 * 1024
     private static let maxConcurrentConnections = 64
-    private static let validEfforts: Set<String> = ["xhigh", "high", "low", "off"]
+    private static let validEfforts: Set<String> = ["xhigh", "high", "medium", "low", "off"]
     private static let allowedRoles: Set<String> = ["system", "developer", "user", "assistant", "tool"]
 
     public init(
@@ -350,11 +350,12 @@ public final class Q4OpenAIServer: @unchecked Sendable {
 
         let requestedEffort = (json["reasoning_effort"] as? String) ?? defaultEffort
         guard Self.validEfforts.contains(requestedEffort) else {
-            sendJSONError(fd: fd, status: "400 Bad Request", message: "Invalid reasoning_effort; expected xhigh, high, low, or off")
+            sendJSONError(fd: fd, status: "400 Bad Request", message: "Invalid reasoning_effort; expected xhigh, high, medium, low, or off")
             return
         }
 
-        var sampling = SamplingParams.qwen4Default
+        let family = scheduler.modelFamily
+        var sampling = SamplingParams.defaultParams(for: family)
         if let t = (json["temperature"] as? NSNumber)?.floatValue, t.isFinite { sampling.temperature = max(0.0, min(t, 5.0)) }
         if let p = (json["top_p"] as? NSNumber)?.floatValue, p.isFinite { sampling.topP = max(0.01, min(p, 1.0)) }
         if let k = (json["top_k"] as? NSNumber)?.intValue { sampling.topK = max(1, min(k, 256)) }
@@ -407,64 +408,110 @@ public final class Q4OpenAIServer: @unchecked Sendable {
 
             var inThinking = (requestedEffort != "off")
             var toolGate = ToolCallStreamGate()
+            var museParser = MuseGlimmerOutputParser(initialRecipient: requestedEffort == "off" ? "user" : nil)
             var streamedContentBytes = 0
             while true {
                 switch channel.popBatch() {
                 case .tokens(let batch):
                     for (tok, text) in batch {
-                        if tok == thinkEndId { inThinking = false; continue }
-                        if tok == thinkStartId { inThinking = true; continue }
-                        let visible: String
-                        if inThinking {
-                            visible = text
-                        } else if toolsEnabled {
-                            streamedContentBytes += text.utf8.count
-                            if streamedContentBytes > 32 * 1024 * 1024 {
-                                channel.cancel()
-                                return
+                        switch family {
+                        case .qwen4:
+                            if tok == thinkEndId { inThinking = false; continue }
+                            if tok == thinkStartId { inThinking = true; continue }
+                            let visible: String
+                            if inThinking {
+                                visible = text
+                            } else if toolsEnabled {
+                                streamedContentBytes += text.utf8.count
+                                if streamedContentBytes > 32 * 1024 * 1024 {
+                                    channel.cancel()
+                                    return
+                                }
+                                visible = toolGate.push(text)
+                            } else {
+                                visible = text
                             }
-                            visible = toolGate.push(text)
-                        } else {
-                            visible = text
-                        }
-                        if visible.isEmpty { continue }
-                        let delta: [String: Any] = inThinking ? ["reasoning_content": visible] : ["content": visible]
-                        let chunk: [String: Any] = [
-                            "id": reqId,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": modelName,
-                            "choices": [["index": 0, "delta": delta, "finish_reason": NSNull()]]
-                        ]
-                        if let d = try? JSONSerialization.data(withJSONObject: chunk),
-                           let s = String(data: d, encoding: .utf8) {
-                            if !writeAll(fd: fd, data: Data("data: \(s)\n\n".utf8)) {
-                                channel.cancel()
-                                return
+                            if visible.isEmpty { continue }
+                            let delta: [String: Any] = inThinking ? ["reasoning_content": visible] : ["content": visible]
+                            let chunk: [String: Any] = [
+                                "id": reqId,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": modelName,
+                                "choices": [["index": 0, "delta": delta, "finish_reason": NSNull()]]
+                            ]
+                            if let d = try? JSONSerialization.data(withJSONObject: chunk),
+                               let s = String(data: d, encoding: .utf8) {
+                                if !writeAll(fd: fd, data: Data("data: \(s)\n\n".utf8)) {
+                                    channel.cancel()
+                                    return
+                                }
                             }
-                        }
-                    }
-                case .done(let res):
-                    if case .success(let stats) = res {
-                        if toolsEnabled {
-                            let tail = toolGate.finishVisible()
-                            if !tail.isEmpty {
+                        case .museGlimmer:
+                            let events = museParser.push(token: tok, text: text, tokenizer: scheduler.tokenizer)
+                            for ev in events {
+                                let delta: [String: Any]
+                                switch ev {
+                                case .reasoning(let r):
+                                    streamedContentBytes += r.utf8.count
+                                    if streamedContentBytes > 32 * 1024 * 1024 {
+                                        channel.cancel()
+                                        return
+                                    }
+                                    delta = ["reasoning_content": r]
+                                case .content(let c):
+                                    streamedContentBytes += c.utf8.count
+                                    if streamedContentBytes > 32 * 1024 * 1024 {
+                                        channel.cancel()
+                                        return
+                                    }
+                                    delta = ["content": c]
+                                }
                                 let chunk: [String: Any] = [
                                     "id": reqId,
                                     "object": "chat.completion.chunk",
                                     "created": created,
                                     "model": modelName,
-                                    "choices": [["index": 0, "delta": ["content": tail], "finish_reason": NSNull()]]
+                                    "choices": [["index": 0, "delta": delta, "finish_reason": NSNull()]]
                                 ]
                                 if let d = try? JSONSerialization.data(withJSONObject: chunk),
                                    let s = String(data: d, encoding: .utf8) {
-                                    _ = writeAll(fd: fd, data: Data("data: \(s)\n\n".utf8))
+                                    if !writeAll(fd: fd, data: Data("data: \(s)\n\n".utf8)) {
+                                        channel.cancel()
+                                        return
+                                    }
                                 }
                             }
                         }
-                        let parsed = toolsEnabled ? ToolCalling.parseAssistantOutput(toolGate.rawContent, tools: tools) : ParsedAssistantTurn(content: "", toolCalls: [])
+                    }
+                case .done(let res):
+                    if case .success(let stats) = res {
+                        let parsedCalls: [ChatToolCall]
+                        switch family {
+                        case .qwen4:
+                            if toolsEnabled {
+                                let tail = toolGate.finishVisible()
+                                if !tail.isEmpty {
+                                    let chunk: [String: Any] = [
+                                        "id": reqId,
+                                        "object": "chat.completion.chunk",
+                                        "created": created,
+                                        "model": modelName,
+                                        "choices": [["index": 0, "delta": ["content": tail], "finish_reason": NSNull()]]
+                                    ]
+                                    if let d = try? JSONSerialization.data(withJSONObject: chunk),
+                                       let s = String(data: d, encoding: .utf8) {
+                                        _ = writeAll(fd: fd, data: Data("data: \(s)\n\n".utf8))
+                                    }
+                                }
+                            }
+                            parsedCalls = toolsEnabled ? ToolCalling.parseAssistantOutput(toolGate.rawContent, tools: tools).toolCalls : []
+                        case .museGlimmer:
+                            parsedCalls = toolsEnabled ? museParser.finish(tools: tools) : []
+                        }
+
                         var finishReason = "stop"
-                        if toolsEnabled && !parsed.toolCalls.isEmpty {
+                        if toolsEnabled && !parsedCalls.isEmpty {
                             finishReason = "tool_calls"
                             let toolChunk: [String: Any] = [
                                 "id": reqId,
@@ -473,7 +520,7 @@ public final class Q4OpenAIServer: @unchecked Sendable {
                                 "model": modelName,
                                 "choices": [[
                                     "index": 0,
-                                    "delta": ["tool_calls": ToolCalling.openAIToolCallsJSON(parsed.toolCalls, includeIndex: true)],
+                                    "delta": ["tool_calls": ToolCalling.openAIToolCallsJSON(parsedCalls, includeIndex: true)],
                                     "finish_reason": NSNull()
                                 ]]
                             ]
@@ -509,26 +556,46 @@ public final class Q4OpenAIServer: @unchecked Sendable {
             let done = DispatchSemaphore(value: 0)
             final class ResultBox: @unchecked Sendable {
                 var inThinking: Bool
+                var museParser: MuseGlimmerOutputParser
                 var reasoningBuf = ""
                 var contentBuf = ""
                 var result: Result<GenerationStats, Error>?
-                init(inThinking: Bool) { self.inThinking = inThinking }
+                init(inThinking: Bool, effortOff: Bool) {
+                    self.inThinking = inThinking
+                    self.museParser = MuseGlimmerOutputParser(initialRecipient: effortOff ? "user" : nil)
+                }
             }
-            let box = ResultBox(inThinking: requestedEffort != "off")
+            let box = ResultBox(inThinking: requestedEffort != "off", effortOff: requestedEffort == "off")
+            let tokRef = scheduler.tokenizer
             let req = BatchRequest(
                 id: reqId,
                 promptTokens: promptTokens,
                 maxTokens: maxTokens,
                 sampling: sampling,
                 onToken: { tok, text in
-                    if tok == thinkEndId { box.inThinking = false; return true }
-                    if tok == thinkStartId { box.inThinking = true; return true }
-                    // Cap non-streaming accumulated text at 32 MB to prevent memory exhaustion
-                    if box.reasoningBuf.utf8.count + box.contentBuf.utf8.count + text.utf8.count > 32 * 1024 * 1024 {
-                        return false
+                    switch family {
+                    case .qwen4:
+                        if tok == thinkEndId { box.inThinking = false; return true }
+                        if tok == thinkStartId { box.inThinking = true; return true }
+                        if box.reasoningBuf.utf8.count + box.contentBuf.utf8.count + text.utf8.count > 32 * 1024 * 1024 {
+                            return false
+                        }
+                        if box.inThinking { box.reasoningBuf += text } else { box.contentBuf += text }
+                        return true
+                    case .museGlimmer:
+                        let events = box.museParser.push(token: tok, text: text, tokenizer: tokRef)
+                        for ev in events {
+                            switch ev {
+                            case .reasoning(let r):
+                                if box.reasoningBuf.utf8.count + box.contentBuf.utf8.count + r.utf8.count > 32 * 1024 * 1024 { return false }
+                                box.reasoningBuf += r
+                            case .content(let c):
+                                if box.reasoningBuf.utf8.count + box.contentBuf.utf8.count + c.utf8.count > 32 * 1024 * 1024 { return false }
+                                box.contentBuf += c
+                            }
+                        }
+                        return true
                     }
-                    if box.inThinking { box.reasoningBuf += text } else { box.contentBuf += text }
-                    return true
                 },
                 onFinish: { res in
                     box.result = res
@@ -549,7 +616,14 @@ public final class Q4OpenAIServer: @unchecked Sendable {
             done.wait()
             switch box.result {
             case .success(let stats):
-                let parsed = toolsEnabled ? ToolCalling.parseAssistantOutput(box.contentBuf, tools: tools) : ParsedAssistantTurn(content: box.contentBuf, toolCalls: [])
+                let parsed: ParsedAssistantTurn
+                switch family {
+                case .qwen4:
+                    parsed = toolsEnabled ? ToolCalling.parseAssistantOutput(box.contentBuf, tools: tools) : ParsedAssistantTurn(content: box.contentBuf, toolCalls: [])
+                case .museGlimmer:
+                    let calls = toolsEnabled ? box.museParser.finish(tools: tools) : []
+                    parsed = ParsedAssistantTurn(content: box.contentBuf.trimmingCharacters(in: .whitespacesAndNewlines), toolCalls: calls)
+                }
                 var msgObj: [String: Any] = ["role": "assistant"]
                 if parsed.toolCalls.isEmpty {
                     msgObj["content"] = parsed.content

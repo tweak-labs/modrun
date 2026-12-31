@@ -2,18 +2,21 @@
 
 Zero-dependency Swift 6 + Metal 4 inference engine for Apple Silicon (optimized for M5 Max Neural Accelerators), created by [modrun](https://huggingface.co/modrun) at [TweakLabs](https://tweaklabs.org).
 
-Built natively for **Swift-Qwen4-35B-A3B** MLX checkpoints (8-bit, 6-bit, and 4-bit), supporting:
-- **Metal 4 Neural Accelerators (NAX):** FP16/Q8/Q6/Q4 `matmul2d` prefill, adaptive `TM=32`/`TM=64` sparse MoE prefill, and Chunk-64 UT-Transform Gated DeltaNet
-- **Zero-copy `mmap` safetensors loading:** 61.6 GB 8-bit checkpoint loads in ~2.5s with lazy `mmap` for the 20 GB PLE n-gram shards
-- **All-GPU Chained Q8-MTP Speculative Decoding:** 4-bit shadow draft `lm_head` + lossless 8-bit verification with zero-replay GPU state blits and adaptive draft depth (`K = 0..4`)
+Built natively for two Apple Silicon model families:
+- **Swift-Qwen4-35B-A3B** MLX checkpoints (8-bit, 6-bit, and 4-bit) with All-GPU Chained Q8-MTP speculative decoding, Chunk-64 UT-Transform Gated DeltaNet, and lazy `mmap` PLE shards
+- **Muse Glimmer 1.5 30B** (raw Meta BF16 safetensors and 8-bit / 6-bit / 4-bit MLX checkpoints) with **DFlash-2** block-diffusion speculative decoding (`--draft`), `TM=16` Metal 4 NAX verify kernels, sliding-window ring KV cache (`39` local + `13` global NoPE layers), and Muse Spark Open reasoning + `<atem:function_calls>` tool calling
+
+Core capabilities:
+- **Metal 4 Neural Accelerators (NAX):** BF16/FP16/Q8/Q6/Q4 `matmul2d` prefill (`TM=64`) and dedicated `TM=16` verify GEMM kernels (verifying 8–16 DFlash-2 draft tokens in one weight read)
+- **Zero-copy `mmap` safetensors loading:** 31.7 GB 8-bit Muse Glimmer loads in `0.090 s` (16-byte aligned); 61.6 GB 8-bit Swift-Qwen4 loads in `2.50 s`
 - **Continuous Batching + Prefix Prompt Caching:** Multi-client OpenAI-compatible HTTP/1.1 + SSE server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` with `reasoning_content` separation and `tools` / `tool_calls`)
-- **Zero external dependencies:** Pure Swift 6 + MSL 4.0 + built-in byte-level BPE tokenizer (`tiktoken.model` / `tokenizer.json`)
+- **Zero external dependencies:** Pure Swift 6 + MSL 4.0 + built-in byte-level BPE tokenizer (`tiktoken.model` and Hugging Face `tokenizer.json` with BPE merges)
 
 ## Requirements
 
 - Apple Silicon Mac (M1–M5; **M5 / macOS 26+** enables Metal 4 Neural Accelerators)
 - macOS 15+ and Swift 6.0+
-- Sufficient unified memory for your checkpoint (e.g., 96–128 GB for 8-bit Swift-Qwen4-35B-A3B at 256K context)
+- Sufficient unified memory for your checkpoint (e.g., 48–64 GB for 8-bit Muse Glimmer 1.5, 96–128 GB for raw BF16 Muse Glimmer 1.5 or 8-bit Swift-Qwen4-35B-A3B at 256K context)
 
 ## Install
 
@@ -22,18 +25,18 @@ Built natively for **Swift-Qwen4-35B-A3B** MLX checkpoints (8-bit, 6-bit, and 4-
 From Hugging Face:
 
 ```bash
-hf download modrun/river --local-dir ./river-v0.1.0
-cd river-v0.1.0
+hf download modrun/river --local-dir ./river-v0.2.0
+cd river-v0.2.0
 # Verify checksum (optional)
-shasum -a 256 -c river-v0.1.0-macos-arm64.tar.gz.sha256
-tar -xzf river-v0.1.0-macos-arm64.tar.gz
+shasum -a 256 -c river-v0.2.0-macos-arm64.tar.gz.sha256
+tar -xzf river-v0.2.0-macos-arm64.tar.gz
 # Remove macOS Gatekeeper quarantine flag on unsigned binaries
 xattr -d com.apple.quarantine river
 # Install to PATH (optional)
 mv river /usr/local/bin/river
 ```
 
-Or download `river-v0.1.0-macos-arm64.tar.gz` (and its `.sha256` checksum) from the [Releases](https://github.com/tweak-labs/river/releases) page and run the same checksum, extract, and quarantine steps.
+Or download `river-v0.2.0-macos-arm64.tar.gz` (and its `.sha256` checksum) from the [Releases](https://github.com/tweak-labs/river/releases) page and run the same checksum, extract, and quarantine steps.
 
 > **Note:** macOS Gatekeeper flags browser-downloaded unsigned binaries until you run `xattr -d com.apple.quarantine river` (or build locally from source below).
 
@@ -54,22 +57,16 @@ cp .build/release/river /usr/local/bin/river
 ### 1. Run self-tests & benchmarks
 
 ```bash
-river test    # 19 CPU-vs-GPU numerical, tool-calling, & concurrency verification tests
+river test    # 34 CPU-vs-GPU numerical, DFlash-2, tool-calling, concurrency, & security self-tests
 river bench   # Microbenchmarks + full 40-layer Qwen4-35B-A3B benchmark
 ```
 
-### 2. Interactive chat or single-shot generation
-
-First, download a compatible MLX checkpoint (for example, Swift-Qwen4-35B-A3B 8-bit):
+### 2. Run Swift-Qwen4-35B-A3B (8-bit MLX)
 
 ```bash
 hf download ukisai/Swift-Qwen4-35B-A3B-MLX-8bit \
   --local-dir ./models/Swift-Qwen4-35B-A3B-MLX-8bit
-```
 
-Then run `river`:
-
-```bash
 # Interactive REPL (auto-sizes context up to 262,144 on 128 GB Macs)
 river run ./models/Swift-Qwen4-35B-A3B-MLX-8bit
 
@@ -80,7 +77,31 @@ river run ./models/Swift-Qwen4-35B-A3B-MLX-8bit \
   --max-tokens 1024
 ```
 
-### 3. OpenAI-compatible HTTP/SSE server
+### 3. Run Muse Glimmer 1.5 30B (8-bit MLX or Raw BF16) + DFlash-2
+
+`river` auto-detects Muse Glimmer 1.5 from `config.json` and runs raw Meta BF16 safetensors (`meta-models/Muse-Glimmer-1.5-30B`) or 8-bit/6-bit/4-bit MLX checkpoints directly. Pair with `--draft` for lossless DFlash-2 speculative decoding:
+
+```bash
+hf download modrun/Muse-Glimmer-1.5-30B-MLX-8bit \
+  --local-dir ./models/Muse-Glimmer-1.5-30B-MLX-8bit
+hf download modrun/Muse-Glimmer-1.5-30B-assistant-MLX-4bit \
+  --local-dir ./models/Muse-Glimmer-1.5-30B-assistant-MLX-4bit
+
+# Interactive chat or single prompt with DFlash-2 (block size 8 or 16)
+river run ./models/Muse-Glimmer-1.5-30B-MLX-8bit \
+  --draft ./models/Muse-Glimmer-1.5-30B-assistant-MLX-4bit \
+  --draft-block-size 16 \
+  --prompt "Write a clean Python function is_valid_bst(root)." \
+  --effort low
+
+# OpenAI-compatible server with Solo-DFlash2 + 4-slot continuous batching
+river serve ./models/Muse-Glimmer-1.5-30B-MLX-8bit \
+  --draft ./models/Muse-Glimmer-1.5-30B-assistant-MLX-4bit \
+  --draft-block-size 16 \
+  --port 8080 --max-slots 4
+```
+
+### 4. OpenAI-compatible HTTP/SSE server & tool calling
 
 ```bash
 river serve ./models/Swift-Qwen4-35B-A3B-MLX-8bit --port 8080 --max-slots 4
@@ -99,14 +120,14 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-`river serve` also accepts OpenAI-style `tools`. The server renders the Qwen4 tool prompt, returns structured `tool_calls`, and leaves function execution to the client. `tool_choice` is `auto` (default) or `none`. Streaming responses hide the raw `<tool_call>` markup and emit a `tool_calls` delta at the end of the turn.
+`river serve` also accepts OpenAI-style `tools` on both Qwen4 (`<tool_call>`) and Muse Glimmer 1.5 (`<atem:function_calls>`). The server renders the model's native tool prompt, returns structured `tool_calls`, and leaves function execution to the client. `tool_choice` is `auto` (default) or `none`. Streaming responses hide raw tool markup and emit a `tool_calls` delta at the end of the turn.
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "Swift-Qwen4-35B-A3B-MLX-8bit",
-    "reasoning_effort": "off",
+    "model": "Muse-Glimmer-1.5-30B-MLX-8bit",
+    "reasoning_effort": "low",
     "temperature": 0,
     "messages": [{"role": "user", "content": "What is 17 * 19? Use the multiply tool."}],
     "tools": [{
@@ -133,8 +154,8 @@ A tool turn returns `finish_reason: "tool_calls"` with `function.arguments` as a
 curl http://127.0.0.1:8080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "Swift-Qwen4-35B-A3B-MLX-8bit",
-    "reasoning_effort": "off",
+    "model": "Muse-Glimmer-1.5-30B-MLX-8bit",
+    "reasoning_effort": "low",
     "temperature": 0,
     "messages": [
       {"role": "user", "content": "What is 17 * 19? Use the multiply tool."},
@@ -170,34 +191,52 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 river run ./models/Swift-Qwen4-35B-A3B-MLX-8bit --ctx 524288
 
 # Up to 1M context on high-memory Apple Silicon Macs
-river run ./models/Swift-Qwen4-35B-A3B-MLX-8bit --ctx 1048576
+river run ./models/Muse-Glimmer-1.5-30B-MLX-8bit --ctx 1048576
 
 # Lower context per slot to save unified memory or run more concurrent slots
 river serve ./models/Swift-Qwen4-35B-A3B-MLX-8bit --ctx 32768 --max-slots 8
 ```
 
-**KV cache memory footprint (Qwen4-35B-A3B):** Because 30 of 40 layers are constant-memory Gated DeltaNet layers and only 10 layers (+ 1 MTP layer) store attention KV cache, KV memory scales at only **`~25.1 KB / token`** per active slot:
-- `--ctx 32768` (32K) → `~0.8 GB` per slot
-- `--ctx 65536` (64K) → `~1.6 GB` per slot
-- `--ctx 131072` (128K) → `~3.3 GB` per slot
-- `--ctx 262144` (256K) → `~6.6 GB` per slot
-- `--ctx 524288` (512K) → `~13.2 GB` per slot
-- `--ctx 1048576` (1M) → `~26.4 GB` per slot
+**KV cache memory footprint:**
+- **Qwen4-35B-A3B** (30 constant-memory Gated DeltaNet + 10 full attention + 1 MTP): **`~25.1 KB / token`** per slot (`~0.8 GB` @ 32K · `~1.6 GB` @ 64K · `~3.3 GB` @ 128K · `~6.6 GB` @ 256K · `~13.2 GB` @ 512K · `~26.4 GB` @ 1M).
+- **Muse Glimmer 1.5 30B** (39 sliding-window `2048` ring buffers + 13 global NoPE layers): fixed **`~102 MB`** for all 39 local layers plus **`~13.3 KB / token`** for the 13 global layers (`~0.5 GB` @ 32K · `~1.0 GB` @ 64K · `~1.8 GB` @ 128K · `~3.5 GB` @ 256K · `~7.0 GB` @ 512K · `~14.0 GB` @ 1M).
 
 > **Tip for `river serve`:** Total KV memory is `slots × per-slot KV`. If you want very large context (e.g., `--ctx 524288`), pair it with `--max-slots 1` or `--max-slots 2`.
 
 ### Key CLI Options
 
 - **`--max-tokens <n>`** (default: `32768`, max `1048576`): Maximum output tokens per turn.
-- **`--effort <xhigh|high|low|off>`** (default: `xhigh`): Controls Qwen4 thinking depth. Use `off` for instant non-reasoning replies or `low`/`high`/`xhigh` for complex coding and math. In `river serve`, clients can also override `reasoning_effort` per request in the JSON body.
-- **`--temp <f>` / `--top-p <f>` / `--top-k <n>`** (defaults: `1.0` / `0.95` / `20`): Sampling parameters. Set `--temp 0` for deterministic greedy decoding (fastest with All-GPU chained MTP).
+- **`--effort <xhigh|high|medium|low|off>`** (default: `xhigh`): Controls reasoning depth. Use `off` for instant non-reasoning replies or `low`/`medium`/`high`/`xhigh` for complex coding and math. In `river serve`, clients can override `reasoning_effort` per request.
+- **`--temp <f>` / `--top-p <f>` / `--top-k <n>`** (defaults: `1.0` / `0.95` / `20` Qwen4 or `64` Muse Glimmer): Sampling parameters. Set `--temp 0` for deterministic greedy decoding.
+- **`--draft <dflash2-dir>` / `--draft-block-size <2..16>`** (Muse Glimmer 1.5, default block size `8`): Enables lossless DFlash-2 speculative decoding (`block=16` peaks on structured coding/JSON; `block=8` balances mixed/sampled output).
 - **`--system <text>`** (`run` only): Sets a system prompt for single-shot or interactive REPL sessions. Type `/clear` inside the REPL to reset conversation history and prefix cache, or `exit` to quit.
-- **`--max-slots <1..8>`** (`serve` only, default: `4`): Number of concurrent continuous-batching GPU slots. When 1 request is active, `river` automatically uses Solo-MTP speculative decoding; when 2+ requests arrive, it switches seamlessly to batched decoding sharing one weight read.
-- **`--no-mtp`**: Disables MTP speculative decoding (runs pure autoregressive decoding and frees the ~271 MB shadow draft head + ~245 MB verify capture buffers).
+- **`--max-slots <1..8>`** (`serve` only, default: `4`): Number of concurrent continuous-batching GPU slots. When 1 request is active, `river` runs Solo-MTP (Qwen4) or Solo-DFlash2 (Muse Glimmer); when 2+ requests arrive, it switches seamlessly to batched decoding sharing one weight read.
+- **`--no-mtp`**: Disables speculative decoding (`Q8-MTP` on Qwen4 or `Solo-DFlash2` on Muse Glimmer).
 - **`--no-prefix-cache`** (`serve` only): Disables cross-request prefix prompt caching and immediately zeroes KV/GDN state after every request (recommended for multi-tenant servers).
 - **`--host <ip>` / `--port <n>` / `--cors-origin <origin>`** (`serve` only): Configure bind address (default `127.0.0.1`), port (default `8080`), and optional single-origin CORS header for browser UIs.
 
 ## Measured Performance (Apple M5 Max, 128 GB)
+
+### Muse Glimmer 1.5 30B (Dense 52-Layer, 30 Dec 2026)
+
+All Muse Glimmer 1.5 numbers below were measured locally on Apple M5 Max (128 GB, Metal 4 NAX) using official Meta BF16 weights (`meta-models/Muse-Glimmer-1.5-30B`) and our 16-byte-aligned 8-bit MLX / DFlash-2 conversions derived directly from them.
+
+![river v0.2.0 Muse Glimmer 1.5 + DFlash-2 Benchmarks on Apple M5 Max](assets/river_muse_glimmer_benchmarks.png)
+
+| Configuration | Weights | JSON (greedy) | Python (greedy) | Math (`low`) | vs. Plain Baseline |
+|---|---|---:|---:|---:|---|
+| **river 8-bit MLX + 4-bit DFlash-2 (`block=16`)** | 8-bit MLX | **101.0 tok/s** | **74.5 tok/s** | **44.5 tok/s** | **6.6× JSON · 4.7× code** |
+| **river 8-bit MLX + 8-bit DFlash-2 (`block=16`)** | 8-bit MLX | 75.2 tok/s e2e | **67.7 tok/s** | 36.1 tok/s e2e | **4.9× JSON · 4.3× code** |
+| **river 8-bit MLX + 8-bit DFlash-2 (`block=8`)** | 8-bit MLX | 49.1 tok/s e2e | 47.5 tok/s | 32.2 tok/s e2e | **3.2× JSON · 3.0× code** |
+| **river Raw BF16 + 8-bit DFlash-2 (`block=16`)** | Raw BF16 | 53.7 tok/s e2e | 38.5 tok/s e2e | 23.2 tok/s e2e | **5.6× vs. plain BF16** |
+| **river 8-bit MLX (4-stream batching)** | 8-bit MLX | **45.4 agg tok/s** | `11.3 / stream` | 4 clients | **3.0× solo 8-bit** |
+| **river 8-bit MLX (plain `M=1`)** | 8-bit MLX | 15.2 tok/s | 15.9 tok/s | 15.5 tok/s | **1.6× vs. plain BF16** |
+| **river Raw BF16 (plain `M=1`)** | Raw BF16 | 9.5 tok/s | 9.5 tok/s | 9.6 tok/s | ~98% M5 Max DRAM peak |
+
+- **Zero-copy `mmap` load:** **`0.090 s`** for 31.7 GB 8-bit MLX (`1.23–1.27 s` with DFlash-2 drafter); `3.91 s` for 59 GB raw BF16.
+- **Warm Metal 4 NAX prefill (8-bit MLX):** **`606.2 tok/s`** at ~1K (`1,105` tok) · **`437.3 tok/s`** at ~4K (`3,985` tok); raw BF16 warm prefill **`558.9 tok/s`** at `1,405` tok.
+
+### Swift-Qwen4-35B-A3B (8-Bit MLX, 19 Dec 2026)
 
 All numbers below are from `ukisai/Swift-Qwen4-35B-A3B-MLX-8bit`, measured locally on 19 Dec 2026.
 
@@ -222,10 +261,10 @@ All numbers below are from `ukisai/Swift-Qwen4-35B-A3B-MLX-8bit`, measured local
 
 - `river serve` binds to **`127.0.0.1`** by default with no wildcard CORS. It does not implement built-in TLS or authentication — keep it localhost-only or place it behind a TLS/auth reverse proxy (Caddy/nginx) if exposing it on a network.
 - Pass `--no-prefix-cache` when serving mutually untrusted users on the same `river serve` instance to disable cross-request prefix reuse and scrub slot KV/GDN state immediately upon request completion.
-- Checkpoints are strictly validated at load time (`config.json` bounds, safetensors path traversal/offsets/dtypes, and cross-file tensor dimensions).
+- Checkpoints and `--draft` drafters are strictly validated at load time (`config.json` bounds, target-vs-draft compatibility, safetensors path traversal/offsets/dtypes/alignment, and cross-file tensor dimensions).
 
 ## License
 
-river is MIT. See [LICENSE](LICENSE).
+river is Apache 2.0. See [LICENSE](LICENSE).
 
-Weights are not bundled with river. Download the checkpoint from Hugging Face. The Swift/Qwen weights are Apache 2.0.
+Weights are not bundled with river. Download checkpoints from Hugging Face. The Swift/Qwen and Muse Glimmer weights are Apache 2.0.

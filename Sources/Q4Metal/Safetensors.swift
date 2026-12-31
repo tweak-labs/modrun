@@ -235,6 +235,11 @@ public final class ShardedSafetensors: @unchecked Sendable {
         var shardNames: Set<String> = []
 
         if FileManager.default.fileExists(atPath: indexURL.path) {
+            let idxAttrs = try FileManager.default.attributesOfItem(atPath: indexURL.path)
+            let idxSize = (idxAttrs[.size] as? NSNumber)?.intValue ?? 0
+            guard idxSize > 0 && idxSize <= 64 * 1024 * 1024 else {
+                throw Q4MetalError.invalidModel("model.safetensors.index.json size (\(idxSize)) invalid or exceeds 64 MB limit")
+            }
             let data = try Data(contentsOf: indexURL)
             guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let wmap = json["weight_map"] as? [String: String] else {
@@ -302,10 +307,13 @@ public final class ShardedSafetensors: @unchecked Sendable {
     }
 
     public func quantized(_ prefix: String, config: Qwen4Config, requireGPUAlignment: Bool = true) throws -> QuantizedTensor {
+        try quantized(prefix, spec: config.quantSpec(for: prefix), requireGPUAlignment: requireGPUAlignment)
+    }
+
+    public func quantized(_ prefix: String, spec: QuantizationSpec, requireGPUAlignment: Bool = true) throws -> QuantizedTensor {
         let w = try requireTensor("\(prefix).weight", requireGPUAlignment: requireGPUAlignment)
         let s = try requireTensor("\(prefix).scales", requireGPUAlignment: requireGPUAlignment)
         let b = try requireTensor("\(prefix).biases", requireGPUAlignment: requireGPUAlignment)
-        let spec = config.quantSpec(for: prefix)
 
         guard w.dtype == .u32 else {
             throw Q4MetalError.invalidModel("Expected U32 packed weight for \(prefix), got \(w.dtype.rawValue)")

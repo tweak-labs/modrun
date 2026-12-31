@@ -192,7 +192,7 @@ public enum ToolCalling {
     }
 
     public static func parseAssistantOutput(_ text: String, tools: [ChatTool]) -> ParsedAssistantTurn {
-        let typesByTool = Dictionary(uniqueKeysWithValues: tools.map { ($0.name, $0.parameterTypes) })
+        let typesByTool = Dictionary(tools.map { ($0.name, $0.parameterTypes) }, uniquingKeysWith: { first, _ in first })
         var toolCalls: [ChatToolCall] = []
         var content = ""
         var cursor = text.startIndex
@@ -253,6 +253,7 @@ public enum ToolCalling {
         }
         var tools: [ChatTool] = []
         tools.reserveCapacity(arr.count)
+        var seenNames = Set<String>()
         for item in arr {
             guard let dict = item as? [String: Any] else {
                 throw ToolCallingError.badRequest("Each tool must be an object")
@@ -271,6 +272,9 @@ public enum ToolCalling {
             let safeName = sanitizeName(name)
             guard !safeName.isEmpty, safeName.count <= maxNameLength else {
                 throw ToolCallingError.badRequest("Invalid tool function name")
+            }
+            guard seenNames.insert(safeName).inserted else {
+                throw ToolCallingError.badRequest("Duplicate tool function name: \(safeName)")
             }
             var normalizedFn = function
             normalizedFn["name"] = safeName
@@ -497,5 +501,313 @@ public enum ToolCalling {
 
     private static func newCallId() -> String {
         "call_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(24)
+    }
+
+    // MARK: - Muse Spark Open (Muse Glimmer 1.5) Tools & Output Parsing
+
+    public static func museEscapeText(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "<|", with: "< |")
+            .replacingOccurrences(of: "<image>", with: "< image>")
+            .replacingOccurrences(of: "<video>", with: "< video>")
+    }
+
+    public static func museEscapeHeader(_ value: String) -> String {
+        museEscapeText(value)
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
+
+    public static func museEscapeAttr(_ value: String) -> String {
+        museEscapeHeader(value)
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+    }
+
+    public static func museToolDefsPrompt(_ tools: [ChatTool]) -> String {
+        var out = """
+        In this environment you have access to a set of tools you can use to answer the user's question.
+
+        You can invoke a function by writing a "<atem:function_calls>" block like the following:
+        <atem:function_calls>
+        <atem:invoke name="$FUNCTION_NAME">
+        <atem:parameter name="$PARAMETER_NAME">$PARAMETER_VALUE</atem:parameter>
+        ...
+        </atem:invoke>
+        </atem:function_calls>
+
+        String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.
+        Here are the functions available in JSONSchema format:
+        // Tool metadata
+        {"name": "", "description": ""}
+        // Function schemas
+        """
+        for tool in tools {
+            var name = tool.name
+            var desc = ""
+            var paramsObj: [String: Any] = ["type": "object", "properties": [String: Any](), "additionalProperties": false]
+            if let data = tool.jsonLine.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let fn = obj["function"] as? [String: Any] {
+                if let n = fn["name"] as? String { name = n }
+                if let d = fn["description"] as? String { desc = d }
+                if var p = fn["parameters"] as? [String: Any], !p.isEmpty {
+                    if p["additionalProperties"] == nil { p["additionalProperties"] = false }
+                    paramsObj = p
+                }
+            }
+            let nameJSON = jsonStringLiteral(name)
+            let descJSON = jsonStringLiteral(desc)
+            let paramsJSON: String
+            if JSONSerialization.isValidJSONObject(paramsObj),
+               let pData = try? JSONSerialization.data(withJSONObject: paramsObj, options: [.sortedKeys]),
+               let pStr = String(data: pData, encoding: .utf8) {
+                paramsJSON = pStr
+            } else {
+                paramsJSON = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"
+            }
+            out += "\n{\"name\": \(museEscapeText(nameJSON)), \"description\": \(museEscapeText(descJSON)), \"parameters\": \(museEscapeText(paramsJSON))}"
+        }
+        out += """
+
+
+        Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:
+        (If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)
+
+        to=example_tool_name_1.example_function_name_1
+
+        <atem:function_calls>
+        <atem:invoke name="example_tool_name_1.example_function_name_1">
+        <atem:parameter name="example_parameter_1">value_1</atem:parameter>
+        </atem:invoke>
+        </atem:function_calls>
+
+        to=example_tool_name_2.example_function_name_2
+
+        <atem:function_calls>
+        <atem:invoke name="example_tool_name_2.example_function_name_2">
+        <atem:parameter name="example_parameter_2">This is the value for the second parameter
+        that can span
+        "multiple" lines
+        </atem:parameter>
+        <atem:parameter name="example_parameter_3">value_3</atem:parameter>
+        </atem:invoke>
+        </atem:function_calls>
+
+        Tool Use Constraints:
+        You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.
+        """
+        return out
+    }
+
+    public static func museRenderAtemCall(_ call: ChatToolCall) -> String {
+        let safeName = sanitizeName(call.name)
+        var out = "<atem:function_calls>\n<atem:invoke name=\"\(museEscapeAttr(safeName))\">\n"
+        if let args = parseJSONObject(call.argumentsJSON) {
+            for key in args.keys.sorted() {
+                let safeKey = sanitizeName(key)
+                guard !safeKey.isEmpty, let val = args[key] else { continue }
+                out += "<atem:parameter name=\"\(museEscapeAttr(safeKey))\">"
+                out += museEscapeText(renderParameterValue(val))
+                out += "</atem:parameter>\n"
+            }
+        }
+        out += "</atem:invoke>\n</atem:function_calls>"
+        return out
+    }
+
+    public static func parseMuseAtemToolCalls(_ text: String, tools: [ChatTool]) -> [ChatToolCall] {
+        let typesByTool = Dictionary(tools.map { ($0.name, $0.parameterTypes) }, uniquingKeysWith: { first, _ in first })
+        var calls: [ChatToolCall] = []
+        var cursor = text.startIndex
+        let invokePrefix = "<atem:invoke name=\""
+
+        while let invStart = text.range(of: invokePrefix, range: cursor..<text.endIndex) {
+            let afterName = text[invStart.upperBound...]
+            guard let nameQuoteEnd = afterName.firstIndex(of: "\"") else { break }
+            let rawName = unescapeXMLAttr(String(afterName[..<nameQuoteEnd]))
+            let name = sanitizeName(rawName)
+            guard let tagEnd = text.range(of: ">", range: nameQuoteEnd..<text.endIndex) else { break }
+            let bodyStart = tagEnd.upperBound
+            let invEnd = text.range(of: "</atem:invoke>", range: bodyStart..<text.endIndex)
+            let body = text[bodyStart..<(invEnd?.lowerBound ?? text.endIndex)]
+
+            if !name.isEmpty {
+                let types = typesByTool[name] ?? [:]
+                var args: [String: Any] = [:]
+                var pCursor = body.startIndex
+                let paramPrefix = "<atem:parameter name=\""
+                while let pStart = body.range(of: paramPrefix, range: pCursor..<body.endIndex) {
+                    let afterKey = body[pStart.upperBound...]
+                    guard let keyQuoteEnd = afterKey.firstIndex(of: "\"") else { break }
+                    let key = sanitizeName(unescapeXMLAttr(String(afterKey[..<keyQuoteEnd])))
+                    guard let pTagEnd = body.range(of: ">", range: keyQuoteEnd..<body.endIndex) else { break }
+                    let valStart = pTagEnd.upperBound
+                    let pEnd = body.range(of: "</atem:parameter>", range: valStart..<body.endIndex)
+                    let rawVal = String(body[valStart..<(pEnd?.lowerBound ?? body.endIndex)])
+                    if !key.isEmpty {
+                        args[key] = coerceParameter(rawVal, type: types[key])
+                    }
+                    pCursor = pEnd?.upperBound ?? body.endIndex
+                    if pEnd == nil { break }
+                }
+
+                let argumentsJSON: String
+                if JSONSerialization.isValidJSONObject(args),
+                   let data = try? JSONSerialization.data(withJSONObject: args, options: [.sortedKeys]),
+                   let s = String(data: data, encoding: .utf8) {
+                    argumentsJSON = s
+                } else {
+                    argumentsJSON = "{}"
+                }
+                calls.append(ChatToolCall(id: newCallId(), name: name, argumentsJSON: argumentsJSON))
+                if calls.count >= maxToolCalls { break }
+            }
+
+            cursor = invEnd?.upperBound ?? text.endIndex
+            if invEnd == nil { break }
+        }
+        return calls
+    }
+
+    private static func jsonStringLiteral(_ value: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [value]),
+           let s = String(data: data, encoding: .utf8),
+           s.count >= 2 {
+            return String(s.dropFirst().dropLast())
+        }
+        return "\"\(value)\""
+    }
+
+    private static func unescapeXMLAttr(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&amp;", with: "&")
+    }
+}
+
+/// Incremental parser for Muse Spark Open assistant turns (`to=self|commentary|user|<tool>`).
+/// Routes `self` segments to reasoning, `user`/`commentary` to visible content, and tool recipients to `<atem:function_calls>`.
+public struct MuseGlimmerOutputParser: Sendable {
+    public enum Event: Sendable {
+        case reasoning(String)
+        case content(String)
+    }
+
+    private enum State {
+        case header
+        case body(recipient: String)
+    }
+
+    private var state: State
+    private var headerBuf: String = ""
+    private var toolBodyBuf: String = ""
+    public private(set) var rawToolBlocks: [String] = []
+
+    private static let maxHeaderBytes = 1024
+    private static let maxToolBodyBytes = 1024 * 1024
+
+    /// Pass `initialRecipient: "user"` when the prompt already ended with `<|start|>assistant to=user<|message|>` (`effort == "off"`).
+    public init(initialRecipient: String? = nil) {
+        if let r = initialRecipient {
+            self.state = .body(recipient: r)
+        } else {
+            self.state = .header
+        }
+    }
+
+    public mutating func push(token: Int32, text: String, tokenizer: Qwen4Tokenizer) -> [Event] {
+        if token == tokenizer.startTokenId {
+            flushToolBodyIfNeeded()
+            state = .header
+            headerBuf = ""
+            return []
+        }
+        if token == tokenizer.eomTokenId || token == tokenizer.eotTokenId {
+            flushToolBodyIfNeeded()
+            state = .header
+            headerBuf = ""
+            return []
+        }
+        if token == tokenizer.messageTokenId {
+            let recipient = Self.extractRecipient(from: headerBuf)
+            headerBuf = ""
+            state = .body(recipient: recipient)
+            return []
+        }
+
+        switch state {
+        case .header:
+            if headerBuf.utf8.count < Self.maxHeaderBytes {
+                headerBuf += text
+                if headerBuf.utf8.count > Self.maxHeaderBytes {
+                    headerBuf = String(headerBuf.prefix(Self.maxHeaderBytes))
+                }
+            }
+            // Fallback in case `<|message|>` was decoded inline inside text
+            if let range = headerBuf.range(of: "<|message|>") {
+                let hdr = String(headerBuf[..<range.lowerBound])
+                let after = String(headerBuf[range.upperBound...])
+                let recipient = Self.extractRecipient(from: hdr)
+                headerBuf = ""
+                state = .body(recipient: recipient)
+                if !after.isEmpty {
+                    return emitBody(after, recipient: recipient)
+                }
+            }
+            return []
+        case .body(let recipient):
+            return emitBody(text, recipient: recipient)
+        }
+    }
+
+    public mutating func finish(tools: [ChatTool]) -> [ChatToolCall] {
+        flushToolBodyIfNeeded()
+        var calls: [ChatToolCall] = []
+        for block in rawToolBlocks {
+            calls.append(contentsOf: ToolCalling.parseMuseAtemToolCalls(block, tools: tools))
+            if calls.count >= ToolCalling.maxToolCalls { break }
+        }
+        return Array(calls.prefix(ToolCalling.maxToolCalls))
+    }
+
+    private mutating func emitBody(_ text: String, recipient: String) -> [Event] {
+        guard !text.isEmpty else { return [] }
+        if recipient == "self" {
+            return [.reasoning(text)]
+        } else if recipient == "user" || recipient == "commentary" {
+            return [.content(text)]
+        } else {
+            if rawToolBlocks.count < ToolCalling.maxToolCalls && toolBodyBuf.utf8.count + text.utf8.count <= Self.maxToolBodyBytes {
+                toolBodyBuf += text
+            }
+            return []
+        }
+    }
+
+    private mutating func flushToolBodyIfNeeded() {
+        if !toolBodyBuf.isEmpty {
+            if rawToolBlocks.count < ToolCalling.maxToolCalls {
+                rawToolBlocks.append(toolBodyBuf)
+            }
+            toolBodyBuf = ""
+        }
+    }
+
+    private static func extractRecipient(from header: String) -> String {
+        if let toRange = header.range(of: "to=") {
+            let rest = header[toRange.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if let space = rest.firstIndex(where: { $0.isWhitespace }) {
+                return String(rest[..<space])
+            }
+            if !rest.isEmpty { return rest }
+        }
+        return "user"
     }
 }

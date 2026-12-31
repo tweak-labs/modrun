@@ -78,25 +78,50 @@ public struct ChatMessage: Codable, Sendable {
     }
 }
 
-/// Zero-dependency pure-Swift Qwen4 Byte-Level BPE Tokenizer supporting `tiktoken.model` + `tokenizer_config.json`
-/// (and fallback to `tokenizer-compat/tokenizer.json`).
+/// Zero-dependency pure-Swift Byte-Level BPE Tokenizer supporting both:
+/// - **Qwen4** (`tiktoken.model` + `tokenizer_config.json`, or `tokenizer-compat/tokenizer.json`)
+/// - **Muse Glimmer 1.5** (`tokenizer.json` with HuggingFace BPE `merges` + `pre_tokenizer` regex + Muse Spark Open template)
 public final class Qwen4Tokenizer: @unchecked Sendable {
+    public let family: ModelFamily
     public let encoder: [Data: Int32]
     public let decoder: [Int32: Data]
     public let specialToId: [String: Int32]
     public let idToSpecial: [Int32: String]
     public let eosTokenIds: Set<Int32>
+
+    // Qwen4 special tokens
     public let imStartId: Int32
     public let imEndId: Int32
     public let thinkStartId: Int32
     public let thinkEndId: Int32
     public let toolCallStartId: Int32
     public let toolCallEndId: Int32
+
+    // Muse Glimmer (Muse Spark Open) special tokens
+    public let bosTokenId: Int32
+    public let startTokenId: Int32
+    public let messageTokenId: Int32
+    public let eomTokenId: Int32
+    public let eotTokenId: Int32
+
+    /// Optional HF `tokenizer.json` BPE merge table: key = `(idA << 32) | idB`, value = `(rank << 32) | mergedId`.
+    private let mergeRanks: [UInt64: UInt64]
+    private let byteToId: [Int32]
     private let pretokenizeRegex: NSRegularExpression
     private let specialRegex: NSRegularExpression?
     private var utf8Pending: Data = Data()
 
-    public init(directory: URL) throws {
+    public init(directory: URL, family: ModelFamily? = nil) throws {
+        let resolvedFamily: ModelFamily
+        if let f = family {
+            resolvedFamily = f
+        } else if FileManager.default.fileExists(atPath: directory.appendingPathComponent("config.json").path) {
+            resolvedFamily = (try? ModelFamily.detect(directory: directory)) ?? .qwen4
+        } else {
+            resolvedFamily = .qwen4
+        }
+        self.family = resolvedFamily
+
         let tiktokenURL = directory.appendingPathComponent("tiktoken.model")
         let tokConfigURL = directory.appendingPathComponent("tokenizer_config.json")
         let compatTokJSON = directory.appendingPathComponent("tokenizer-compat/tokenizer.json")
@@ -106,7 +131,9 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
         var dec: [Int32: Data] = [:]
         var specToId: [String: Int32] = [:]
         var idToSpec: [Int32: String] = [:]
+        var mRanks: [UInt64: UInt64] = [:]
         var pattern = #"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"#
+        var hasCustomConfigPattern = false
 
         let maxTokFileBytes = 64 * 1024 * 1024 // 64 MB cap against crafted oversized tokenizer files
         func readBounded(_ url: URL) throws -> Data {
@@ -124,6 +151,7 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
            let cfg = try? JSONSerialization.jsonObject(with: cfgData) as? [String: Any] {
             if let rx = cfg["pretokenize_regex"] as? String, !rx.isEmpty, rx.count <= 512 {
                 pattern = rx
+                hasCustomConfigPattern = true
             }
             if let added = cfg["added_tokens_decoder"] as? [String: Any] {
                 for (idStr, val) in added {
@@ -140,12 +168,11 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
             }
         }
 
-        // 2. Load base BPE ranks from tiktoken.model (preferred) or tokenizer.json
+        // 2. Load base BPE ranks from tiktoken.model (preferred for Qwen4) or tokenizer.json (HuggingFace BPE)
         if FileManager.default.fileExists(atPath: tiktokenURL.path) {
             let rawData = try readBounded(tiktokenURL)
             enc.reserveCapacity(250_000)
             dec.reserveCapacity(250_000)
-            // Split raw UTF-8 bytes by '\n' (0x0A) so Windows '\r\n' line endings split cleanly & fast
             for rawLine in rawData.split(separator: 0x0A, omittingEmptySubsequences: true) {
                 var lineSlice = rawLine
                 if lineSlice.last == 0x0D { lineSlice = lineSlice.dropLast() }
@@ -168,6 +195,14 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
                   let vocab = model["vocab"] as? [String: Int] else {
                 throw Q4MetalError.invalidModel("Malformed tokenizer.json")
             }
+
+            // Extract Split pre-tokenizer regex from tokenizer.json if tokenizer_config.json didn't specify one
+            if !hasCustomConfigPattern, let extracted = Self.extractSplitRegex(from: root["pre_tokenizer"]),
+               extracted.count <= 1024,
+               (try? NSRegularExpression(pattern: extracted, options: [])) != nil {
+                pattern = extracted
+            }
+
             let byteMap = Self.gpt2UnicodeToByte()
             enc.reserveCapacity(vocab.count)
             dec.reserveCapacity(vocab.count)
@@ -185,6 +220,35 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
                 enc[raw] = id
                 dec[id] = raw
             }
+
+            // Build exact HF BPE merge rank table when `merges` are present
+            if let mergesAny = model["merges"] as? [Any], !mergesAny.isEmpty {
+                let cappedMerges = mergesAny.prefix(2_000_000)
+                mRanks.reserveCapacity(cappedMerges.count)
+                for (rankIdx, entry) in cappedMerges.enumerated() {
+                    let aStr: String
+                    let bStr: String
+                    if let pair = entry as? [String], pair.count == 2 {
+                        aStr = pair[0]
+                        bStr = pair[1]
+                    } else if let line = entry as? String, let sp = line.firstIndex(of: " ") {
+                        aStr = String(line[..<sp])
+                        bStr = String(line[line.index(after: sp)...])
+                    } else {
+                        continue
+                    }
+                    if let idA = vocab[aStr], let idB = vocab[bStr], let merged = vocab[aStr + bStr],
+                       idA >= 0, idB >= 0, merged >= 0,
+                       idA < 1_000_000, idB < 1_000_000, merged < 1_000_000 {
+                        let key = (UInt64(UInt32(idA)) << 32) | UInt64(UInt32(idB))
+                        let val = (UInt64(UInt32(rankIdx)) << 32) | UInt64(UInt32(merged))
+                        if mRanks[key] == nil {
+                            mRanks[key] = val
+                        }
+                    }
+                }
+            }
+
             if let addedList = root["added_tokens"] as? [[String: Any]] {
                 for item in addedList {
                     if let idInt = item["id"] as? Int, idInt >= 0 && idInt <= Int(Int32.max),
@@ -198,25 +262,53 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
             }
         }
 
+        var b2id = Array(repeating: Int32(-1), count: 256)
+        for b in 0..<256 {
+            if let id = enc[Data([UInt8(b)])] {
+                b2id[b] = id
+            }
+        }
+
         self.encoder = enc
         self.decoder = dec
         self.specialToId = specToId
         self.idToSpecial = idToSpec
+        self.mergeRanks = mRanks
+        self.byteToId = b2id
+
         self.imStartId = specToId["<|im_start|>"] ?? 248_045
         self.imEndId = specToId["<|im_end|>"] ?? 248_046
         self.thinkStartId = specToId["<think>"] ?? 248_068
         self.thinkEndId = specToId["</think>"] ?? 248_069
         self.toolCallStartId = specToId["<tool_call>"] ?? 248_058
         self.toolCallEndId = specToId["</tool_call>"] ?? 248_059
-        self.eosTokenIds = Set([
-            specToId["<|im_end|>"] ?? 248_046,
-            specToId["<|endoftext|>"] ?? 248_044
-        ])
+
+        self.bosTokenId = specToId["<|begin_of_text|>"] ?? 200_000
+        self.startTokenId = specToId["<|start|>"] ?? 200_022
+        self.messageTokenId = specToId["<|message|>"] ?? 200_023
+        self.eomTokenId = specToId["<|eom|>"] ?? 200_007
+        self.eotTokenId = specToId["<|eot|>"] ?? 200_008
+
+        switch resolvedFamily {
+        case .qwen4:
+            self.eosTokenIds = Set([
+                specToId["<|im_end|>"] ?? 248_046,
+                specToId["<|endoftext|>"] ?? 248_044
+            ])
+        case .museGlimmer:
+            self.eosTokenIds = Set([
+                specToId["<|end_of_text|>"] ?? 200_001,
+                specToId["<|eot|>"] ?? 200_008
+            ])
+        }
 
         self.pretokenizeRegex = try NSRegularExpression(pattern: pattern, options: [])
 
-        if !specToId.isEmpty {
-            let escaped = specToId.keys.sorted { $0.count > $1.count }.map { NSRegularExpression.escapedPattern(for: $0) }
+        // Exclude placeholder `<|reserved_special_token_*|>` entries from the special alternation regex
+        // so compiling specialRegex stays sub-millisecond even with 2,048 added tokens.
+        let activeSpecials = specToId.keys.filter { !$0.hasPrefix("<|reserved_special_token_") }
+        if !activeSpecials.isEmpty {
+            let escaped = activeSpecials.sorted { $0.count > $1.count }.map { NSRegularExpression.escapedPattern(for: $0) }
             self.specialRegex = try? NSRegularExpression(pattern: escaped.joined(separator: "|"), options: [])
         } else {
             self.specialRegex = nil
@@ -224,13 +316,16 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
     }
 
     /// Creates a minimal synthetic tokenizer for unit testing without model files on disk.
-    public init(syntheticVocab: [String]) {
+    public init(syntheticVocab: [String], family: ModelFamily = .qwen4) {
+        self.family = family
         var enc: [Data: Int32] = [:]
         var dec: [Int32: Data] = [:]
+        var b2id = Array(repeating: Int32(-1), count: 256)
         for b in 0..<256 {
             let d = Data([UInt8(b)])
             enc[d] = Int32(b)
             dec[Int32(b)] = d
+            b2id[b] = Int32(b)
         }
         var nextId: Int32 = 256
         for s in syntheticVocab {
@@ -242,25 +337,50 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
             }
         }
         self.encoder = enc
-        self.decoder = dec
-        let specToId: [String: Int32] = [
-            "<|endoftext|>": 500, "<|im_start|>": 501, "<|im_end|>": 502,
-            "<think>": 503, "</think>": 504, "<tool_call>": 505, "</tool_call>": 506
-        ]
+        self.mergeRanks = [:]
+        self.byteToId = b2id
+
+        let specToId: [String: Int32]
+        switch family {
+        case .qwen4:
+            specToId = [
+                "<|endoftext|>": 500, "<|im_start|>": 501, "<|im_end|>": 502,
+                "<think>": 503, "</think>": 504, "<tool_call>": 505, "</tool_call>": 506
+            ]
+        case .museGlimmer:
+            specToId = [
+                "<|begin_of_text|>": 500, "<|end_of_text|>": 501, "<|eot|>": 502,
+                "<|eom|>": 503, "<|start|>": 504, "<|message|>": 505
+            ]
+        }
         var idToSpec: [Int32: String] = [:]
         for (s, id) in specToId {
             idToSpec[id] = s
             dec[id] = Data(s.utf8)
         }
+        self.decoder = dec
         self.specialToId = specToId
         self.idToSpecial = idToSpec
-        self.imStartId = 501
-        self.imEndId = 502
-        self.thinkStartId = 503
-        self.thinkEndId = 504
-        self.toolCallStartId = 505
-        self.toolCallEndId = 506
-        self.eosTokenIds = [500, 502]
+        self.imStartId = specToId["<|im_start|>"] ?? 501
+        self.imEndId = specToId["<|im_end|>"] ?? 502
+        self.thinkStartId = specToId["<think>"] ?? 503
+        self.thinkEndId = specToId["</think>"] ?? 504
+        self.toolCallStartId = specToId["<tool_call>"] ?? 505
+        self.toolCallEndId = specToId["</tool_call>"] ?? 506
+
+        self.bosTokenId = specToId["<|begin_of_text|>"] ?? 500
+        self.startTokenId = specToId["<|start|>"] ?? 504
+        self.messageTokenId = specToId["<|message|>"] ?? 505
+        self.eomTokenId = specToId["<|eom|>"] ?? 503
+        self.eotTokenId = specToId["<|eot|>"] ?? 502
+
+        switch family {
+        case .qwen4:
+            self.eosTokenIds = [500, 502]
+        case .museGlimmer:
+            self.eosTokenIds = [501, 502]
+        }
+
         self.pretokenizeRegex = try! NSRegularExpression(pattern: #"\S+|\s+"#, options: [])
         let escaped = specToId.keys.sorted { $0.count > $1.count }.map { NSRegularExpression.escapedPattern(for: $0) }
         self.specialRegex = try? NSRegularExpression(pattern: escaped.joined(separator: "|"), options: [])
@@ -332,6 +452,36 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
             return allOut
         }
 
+        // Fast exact HF BPE merge path when `merges` table was loaded from tokenizer.json
+        if !mergeRanks.isEmpty {
+            var ids: [Int32] = []
+            ids.reserveCapacity(n)
+            for b in piece {
+                let tid = byteToId[Int(b)]
+                if tid >= 0 { ids.append(tid) }
+            }
+            while ids.count > 1 {
+                var bestRank: UInt32 = .max
+                var bestIdx = -1
+                var bestMerged: Int32 = -1
+                for i in 0..<(ids.count - 1) {
+                    let key = (UInt64(UInt32(bitPattern: ids[i])) << 32) | UInt64(UInt32(bitPattern: ids[i + 1]))
+                    if let packed = mergeRanks[key] {
+                        let r = UInt32(packed >> 32)
+                        if r < bestRank {
+                            bestRank = r
+                            bestIdx = i
+                            bestMerged = Int32(bitPattern: UInt32(packed & 0xFFFF_FFFF))
+                        }
+                    }
+                }
+                if bestIdx < 0 { break }
+                ids[bestIdx] = bestMerged
+                ids.remove(at: bestIdx + 1)
+            }
+            return ids
+        }
+
         // Standard tiktoken rank-ordered BPE merge
         var parts: [(start: Int, end: Int)] = (0..<n).map { ($0, $0 + 1) }
 
@@ -384,7 +534,6 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
         guard let d = decoder[token] else { return "" }
         utf8Pending.append(d)
 
-        // Emit longest valid UTF-8 prefix
         var validLen = utf8Pending.count
         while validLen > 0 {
             let slice = utf8Pending.prefix(validLen)
@@ -392,7 +541,6 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
                 utf8Pending.removeFirst(validLen)
                 return str
             }
-            // Only wait if tail looks like an incomplete multi-byte UTF-8 sequence (<= 3 trailing bytes)
             if utf8Pending.count - validLen >= 4 {
                 let fallback = String(decoding: utf8Pending, as: UTF8.self)
                 utf8Pending.removeAll(keepingCapacity: true)
@@ -414,7 +562,7 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
         utf8Pending.removeAll(keepingCapacity: true)
     }
 
-    // MARK: - Exact Qwen4 Chat Template (Anti-Injection: Message Text Tokenized with allowSpecial=false!)
+    // MARK: - Chat Templates (Anti-Injection: User Text Tokenized with allowSpecial=false!)
 
     public func encodeChatPrompt(
         messages: [ChatMessage],
@@ -422,14 +570,38 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
         addGenerationPrompt: Bool = true,
         tools: [ChatTool] = []
     ) -> [Int32] {
+        switch family {
+        case .qwen4:
+            return encodeQwen4ChatPrompt(
+                messages: messages,
+                reasoningEffort: reasoningEffort,
+                addGenerationPrompt: addGenerationPrompt,
+                tools: tools
+            )
+        case .museGlimmer:
+            return encodeMuseGlimmerChatPrompt(
+                messages: messages,
+                reasoningEffort: reasoningEffort,
+                addGenerationPrompt: addGenerationPrompt,
+                tools: tools
+            )
+        }
+    }
+
+    private func encodeQwen4ChatPrompt(
+        messages: [ChatMessage],
+        reasoningEffort: String,
+        addGenerationPrompt: Bool,
+        tools: [ChatTool]
+    ) -> [Int32] {
         var ids: [Int32] = []
         let nl = encodeOrdinary("\n")
 
         let allowedRoles: Set<String> = ["system", "user", "assistant", "tool"]
-        let safeEffort: String = ["xhigh", "high", "low", "off"].contains(reasoningEffort) ? reasoningEffort : "xhigh"
+        let mappedEffort = (reasoningEffort == "medium") ? "high" : reasoningEffort
+        let safeEffort: String = ["xhigh", "high", "low", "off"].contains(mappedEffort) ? mappedEffort : "xhigh"
         let ordered = ToolCalling.reorderToolResults(messages)
 
-        // Qwen4 always opens with Reasoning Effort system block
         ids.append(imStartId)
         ids.append(contentsOf: encodeOrdinary("system\nReasoning effort is set to \(safeEffort)."))
         if !tools.isEmpty {
@@ -439,7 +611,6 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
                 ids.append(contentsOf: encode(tool.jsonLine, allowSpecial: false))
                 ids.append(contentsOf: nl)
             }
-            // Trusted template text: the example <tool_call> tags must be real special tokens.
             ids.append(contentsOf: encode(ToolCalling.toolsPromptSuffix(), allowSpecial: true))
         }
         ids.append(imEndId)
@@ -479,6 +650,170 @@ public final class Qwen4Tokenizer: @unchecked Sendable {
             }
         }
         return ids
+    }
+
+    /// Exact Muse Spark Open chat template matching `meta-models/Muse-Glimmer-1.5-30B` `chat_template.jinja`.
+    private func encodeMuseGlimmerChatPrompt(
+        messages: [ChatMessage],
+        reasoningEffort: String,
+        addGenerationPrompt: Bool,
+        tools: [ChatTool]
+    ) -> [Int32] {
+        var ids: [Int32] = [bosTokenId]
+        let ordered = ToolCalling.reorderToolResults(messages)
+
+        let effortStrength: Int
+        switch reasoningEffort {
+        case "off", "low": effortStrength = 8
+        case "medium": effortStrength = 32
+        case "high": effortStrength = 256
+        default: effortStrength = 512
+        }
+
+        var instructions: String? = nil
+        var rest = ordered
+        if let first = ordered.first, first.role == "system" || first.role == "developer" {
+            let escaped = ToolCalling.museEscapeText(first.content)
+                .replacingOccurrences(of: "Reasoning effort", with: "Reasoning strength")
+                .replacingOccurrences(of: "Reasoning Effort", with: "Reasoning Strength")
+                .replacingOccurrences(of: "reasoning effort", with: "reasoning strength")
+                .replacingOccurrences(of: "REASONING EFFORT", with: "REASONING STRENGTH")
+            if !escaped.isEmpty { instructions = escaped }
+            rest = Array(ordered.dropFirst())
+        }
+
+        var sysParts: [String] = [
+            "You are an open source large language model trained by Meta Superintelligence Labs",
+            "Knowledge cutoff: 2026-02-28."
+        ]
+        if let inst = instructions {
+            sysParts.append(inst)
+        }
+        if !tools.isEmpty {
+            sysParts.append(ToolCalling.museToolDefsPrompt(tools))
+        }
+        if !(instructions?.lowercased().contains("reasoning strength:") ?? false) {
+            sysParts.append("Reasoning strength: \(effortStrength).")
+        }
+
+        var recipients: [String] = ["\"self\"", "\"commentary\""]
+        var recipientBlock = """
+        Use the appropriate recipient for each message:
+
+        - "self": private reasoning and tool planning.
+        - "commentary": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.
+        """
+        if let firstTool = tools.first {
+            let rec = "[func_name] (e.g., \(firstTool.name))"
+            recipients.append("\"\(ToolCalling.museEscapeHeader(rec))\"")
+            recipientBlock += "\n- \"tool\" or \"[tool name]\": the name of the tool to call."
+        }
+        recipients.append("\"user\"")
+        recipientBlock += "\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses."
+        recipientBlock += "\n\n# Valid recipients: \(recipients.joined(separator: ", "))."
+        sysParts.append(recipientBlock)
+
+        ids.append(startTokenId)
+        ids.append(contentsOf: encodeOrdinary("system"))
+        ids.append(messageTokenId)
+        ids.append(contentsOf: encode(sysParts.joined(separator: "\n\n"), allowSpecial: false))
+        ids.append(eotTokenId)
+
+        // Build callId -> toolName map for tool result messages
+        var callIdToName: [String: String] = [:]
+        for m in ordered where m.role == "assistant" {
+            for tc in m.toolCalls {
+                callIdToName[tc.id] = tc.name
+            }
+        }
+
+        for (idx, msg) in rest.enumerated() {
+            let role = msg.role
+            let sameNextRole = (idx + 1 < rest.count) && (rest[idx + 1].role == role)
+            let endTok = sameNextRole ? eomTokenId : eotTokenId
+
+            if role == "system" || role == "developer" {
+                ids.append(startTokenId)
+                ids.append(contentsOf: encodeOrdinary(role))
+                ids.append(messageTokenId)
+                ids.append(contentsOf: encode(ToolCalling.museEscapeText(msg.content), allowSpecial: false))
+                ids.append(eotTokenId)
+            } else if role == "user" {
+                ids.append(startTokenId)
+                ids.append(contentsOf: encodeOrdinary("user"))
+                ids.append(messageTokenId)
+                ids.append(contentsOf: encode(ToolCalling.museEscapeText(msg.content), allowSpecial: false))
+                ids.append(eotTokenId)
+            } else if role == "tool" {
+                let rawName = String((msg.toolCallId.flatMap { callIdToName[$0] } ?? msg.toolCallId ?? "tool").prefix(ToolCalling.maxNameLength))
+                let tname = ToolCalling.museEscapeHeader(rawName)
+                ids.append(startTokenId)
+                ids.append(contentsOf: encodeOrdinary("tool \(tname)"))
+                ids.append(messageTokenId)
+                let body = "<tool_output name=\"\(ToolCalling.museEscapeAttr(rawName))\">\n\(ToolCalling.museEscapeText(msg.content))\n</tool_output>"
+                ids.append(contentsOf: encode(body, allowSpecial: false))
+                ids.append(eotTokenId)
+            } else if role == "assistant" {
+                if let reasoning = msg.reasoningContent, !reasoning.isEmpty {
+                    ids.append(startTokenId)
+                    ids.append(contentsOf: encodeOrdinary("assistant to=self"))
+                    ids.append(messageTokenId)
+                    ids.append(contentsOf: encode(ToolCalling.museEscapeText(reasoning), allowSpecial: false))
+                    ids.append(eomTokenId)
+                }
+                let body = ToolCalling.museEscapeText(msg.content)
+                if !msg.toolCalls.isEmpty {
+                    if !body.isEmpty {
+                        ids.append(startTokenId)
+                        ids.append(contentsOf: encodeOrdinary("assistant to=commentary"))
+                        ids.append(messageTokenId)
+                        ids.append(contentsOf: encode(body, allowSpecial: false))
+                        ids.append(eomTokenId)
+                    }
+                    for (tcIdx, tc) in msg.toolCalls.enumerated() {
+                        ids.append(startTokenId)
+                        ids.append(contentsOf: encodeOrdinary("assistant to=\(ToolCalling.museEscapeHeader(tc.name))"))
+                        ids.append(messageTokenId)
+                        ids.append(contentsOf: encode(ToolCalling.museRenderAtemCall(tc), allowSpecial: false))
+                        ids.append(tcIdx == msg.toolCalls.count - 1 ? endTok : eomTokenId)
+                    }
+                } else {
+                    ids.append(startTokenId)
+                    ids.append(contentsOf: encodeOrdinary("assistant to=user"))
+                    ids.append(messageTokenId)
+                    ids.append(contentsOf: encode(body, allowSpecial: false))
+                    ids.append(eotTokenId)
+                }
+            }
+        }
+
+        if addGenerationPrompt {
+            ids.append(startTokenId)
+            if reasoningEffort == "off" {
+                // Skip private `to=self` reasoning and emit the direct user answer immediately
+                ids.append(contentsOf: encodeOrdinary("assistant to=user"))
+                ids.append(messageTokenId)
+            } else {
+                ids.append(contentsOf: encodeOrdinary("assistant"))
+            }
+        }
+        return ids
+    }
+
+    private static func extractSplitRegex(from rawPreTokenizer: Any?) -> String? {
+        guard let dict = rawPreTokenizer as? [String: Any] else { return nil }
+        let type = dict["type"] as? String
+        if type == "Split",
+           let pat = dict["pattern"] as? [String: Any],
+           let rx = pat["Regex"] as? String, !rx.isEmpty {
+            return rx
+        }
+        if type == "Sequence", let list = dict["pretokenizers"] as? [Any] {
+            for item in list {
+                if let found = extractSplitRegex(from: item) { return found }
+            }
+        }
+        return nil
     }
 
     private static func gpt2UnicodeToByte() -> [UnicodeScalar: UInt8] {
