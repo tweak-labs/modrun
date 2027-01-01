@@ -229,7 +229,7 @@ modrun serve ./models/Swift-Qwen4-35B-A3B-MLX-8bit --ctx 32768 --max-slots 8
 
 All Muse Glimmer 1.5 numbers below were measured locally on Apple M5 Max (128 GB, Metal 4 NAX) using official Meta BF16 weights (`meta-models/Muse-Glimmer-1.5-30B`) and our 16-byte-aligned MLX / DWQ / DFlash-2 conversions derived directly from them.
 
-![modrun Muse Glimmer 1.5 + DFlash-2 Benchmarks on Apple M5 Max](assets/river_muse_glimmer_benchmarks.png)
+![modrun Muse Glimmer 1.5 + DFlash-2 Benchmarks on Apple M5 Max](assets/modrun_muse_glimmer_benchmarks.png)
 
 | Configuration | Weights | JSON (greedy) | Python (greedy) | Math (`low`) | vs. Plain Baseline |
 |---|---|---:|---:|---:|---|
@@ -277,11 +277,11 @@ Measured locally on Apple M5 Max (128 GB, Metal 4 NAX, `--temp 0` greedy) on `uk
 
 All numbers below are from `ukisai/Swift-Qwen4-35B-A3B-MLX-8bit`, measured locally on Apple M5 Max.
 
-![modrun 8-Bit vs. Competitor Setups on Apple M5 Max](assets/river_8bit_vs_competitors.png)
+![modrun 8-Bit vs. Competitor Setups on Apple M5 Max](assets/modrun_8bit_vs_competitors.png)
 
-![modrun Apple Silicon Engine Comparison](assets/river_m5max_benchmarks.png)
+![modrun Apple Silicon Engine Comparison](assets/modrun_m5max_benchmarks.png)
 
-![modrun vs oMLX on the same Swift-Qwen4-35B-A3B-MLX-8bit checkpoint](assets/river_vs_omlx_swift_8bit.png)
+![modrun vs oMLX on the same Swift-Qwen4-35B-A3B-MLX-8bit checkpoint](assets/modrun_vs_omlx_swift_8bit.png)
 
 - **Model load (61.6 GB 8-bit):** `2.50 s`
 - **Pure real 8-bit decode (`--no-mtp`):** `89.3 tok/s`
