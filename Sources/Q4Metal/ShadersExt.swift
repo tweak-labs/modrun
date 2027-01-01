@@ -2669,9 +2669,9 @@ public enum MetalShadersExt {
         constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<desc, execution_simdgroups<4>> op;
         auto mX0 = tX.slice<TK, TM>(0, row_base);
-        auto cT = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), half>();
+        auto cT = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), float>();
         #pragma clang loop unroll(full)
-        for (int i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = half(0);
+        for (int i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
 
         const int global_n = col_base + int(tid);
         const bool valid_n = global_n < N;
@@ -2693,23 +2693,22 @@ public enum MetalShadersExt {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        if (p.scale_out != 1.0f || (p.flags & 1u)) {
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < cT.get_capacity(); ++i) {
-                if (cT.is_valid_element(i)) {
-                    float v = float(cT[i]) * p.scale_out;
-                    if (p.flags & 1u) v = v / (1.0f + exp(-v));
-                    cT[i] = half(v);
-                }
+        auto cOut = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), half>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                float v = cT[i] * p.scale_out;
+                if (p.flags & 1u) v = v / (1.0f + exp(-v));
+                cOut[i] = half(v);
             }
         }
         if (row_base + TM <= M && col_base + TN <= N) {
             auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Y, dextents<int32_t, 2>(N, M));
             auto mY = tY.slice<TN, TM>(col_base, row_base);
-            cT.store(mY);
+            cOut.store(mY);
         } else {
             auto tOut = tensor<threadgroup half, extents<int32_t, TN, TM>, tensor_inline>(tileW, extents<int32_t, TN, TM>());
-            cT.store(tOut);
+            cOut.store(tOut);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const int local_m = int(tid >> 3), c_start = int(tid & 7) * 16, out_m = row_base + local_m;
             if (out_m < M) for (int c = c_start; c < c_start + 16; c++) if (col_base + c < N) Y[size_t(out_m) * N + col_base + c] = tileW[local_m * TN + c];
@@ -2739,9 +2738,9 @@ public enum MetalShadersExt {
         constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<desc, execution_simdgroups<4>> op;
         auto mX0 = tX.slice<TK, TM>(0, row_base);
-        auto cT = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), half>();
+        auto cT = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), float>();
         #pragma clang loop unroll(full)
-        for (int i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = half(0);
+        for (int i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
 
         const uint packedK = uint(K) >> 2;
         const uint numGroups = uint(K) >> 6;
@@ -2768,23 +2767,22 @@ public enum MetalShadersExt {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        if (p.scale_out != 1.0f || (p.flags & 1u)) {
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < cT.get_capacity(); ++i) {
-                if (cT.is_valid_element(i)) {
-                    float v = float(cT[i]) * p.scale_out;
-                    if (p.flags & 1u) v = v / (1.0f + exp(-v));
-                    cT[i] = half(v);
-                }
+        auto cOut = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), half>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                float v = cT[i] * p.scale_out;
+                if (p.flags & 1u) v = v / (1.0f + exp(-v));
+                cOut[i] = half(v);
             }
         }
         if (row_base + TM <= M && col_base + TN <= N) {
             auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Y, dextents<int32_t, 2>(N, M));
             auto mY = tY.slice<TN, TM>(col_base, row_base);
-            cT.store(mY);
+            cOut.store(mY);
         } else {
             auto tOut = tensor<threadgroup half, extents<int32_t, TN, TM>, tensor_inline>(tileW, extents<int32_t, TN, TM>());
-            cT.store(tOut);
+            cOut.store(tOut);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const int local_m = int(tid >> 3), c_start = int(tid & 7) * 16, out_m = row_base + local_m;
             if (out_m < M) for (int c = c_start; c < c_start + 16; c++) if (col_base + c < N) Y[size_t(out_m) * N + col_base + c] = tileW[local_m * TN + c];
@@ -2814,9 +2812,9 @@ public enum MetalShadersExt {
         constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
         matmul2d<desc, execution_simdgroups<4>> op;
         auto mX0 = tX.slice<TK, TM>(0, row_base);
-        auto cT = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), half>();
+        auto cT = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), float>();
         #pragma clang loop unroll(full)
-        for (int i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = half(0);
+        for (int i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
 
         const uint packedK = uint(K) >> 3;
         const uint numGroups = uint(K) >> 6;
@@ -2847,23 +2845,22 @@ public enum MetalShadersExt {
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
-        if (p.scale_out != 1.0f || (p.flags & 1u)) {
-            #pragma clang loop unroll(full)
-            for (int i = 0; i < cT.get_capacity(); ++i) {
-                if (cT.is_valid_element(i)) {
-                    float v = float(cT[i]) * p.scale_out;
-                    if (p.flags & 1u) v = v / (1.0f + exp(-v));
-                    cT[i] = half(v);
-                }
+        auto cOut = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), half>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                float v = cT[i] * p.scale_out;
+                if (p.flags & 1u) v = v / (1.0f + exp(-v));
+                cOut[i] = half(v);
             }
         }
         if (row_base + TM <= M && col_base + TN <= N) {
             auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Y, dextents<int32_t, 2>(N, M));
             auto mY = tY.slice<TN, TM>(col_base, row_base);
-            cT.store(mY);
+            cOut.store(mY);
         } else {
             auto tOut = tensor<threadgroup half, extents<int32_t, TN, TM>, tensor_inline>(tileW, extents<int32_t, TN, TM>());
-            cT.store(tOut);
+            cOut.store(tOut);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             const int local_m = int(tid >> 3), c_start = int(tid & 7) * 16, out_m = row_base + local_m;
             if (out_m < M) for (int c = c_start; c < c_start + 16; c++) if (col_base + c < N) Y[size_t(out_m) * N + col_base + c] = tileW[local_m * TN + c];
@@ -2932,6 +2929,86 @@ public enum MetalShadersExt {
             }
         }
         Out[gid] = half(acc);
+    }
+
+    // Casts half [count] -> float [count] (for FP32 DFlash-2 residual stream initialization from target embed_tokens).
+    kernel void dflash_half_to_float(
+        device const half* Src [[buffer(0)]],
+        device float* Dst [[buffer(1)]],
+        constant uint& count [[buffer(2)]],
+        uint gid [[thread_position_in_grid]]
+    ) {
+        if (gid >= count) return;
+        Dst[gid] = float(Src[gid]);
+    }
+
+    // Fused GroupedDynamicCausalConv(phase=1) + residual add into FP32 residual stream.
+    // Prevents FP16 (>65504) overflow on BF16-trained drafters whose residual stream exceeds 1e5 before RMSNorm.
+    kernel void dflash_grouped_dynamic_conv_add_f32(
+        device const half* Hidden [[buffer(0)]],       // [L, D] sublayer output
+        device const half* DynProj [[buffer(1)]],      // [L, 2 * K * groups]
+        device const bfloat* BaseKernel [[buffer(2)]], // [2, K, D]
+        device float* Residual [[buffer(3)]],          // [L, D] in/out FP32 residual
+        constant DFlashConvParams& p [[buffer(4)]],
+        uint gid [[thread_position_in_grid]]
+    ) {
+        const uint total = p.L * p.D;
+        if (gid >= total) return;
+        const uint t = gid / p.D;
+        const uint d = gid % p.D;
+        const uint groups = p.D / p.group_size;
+        const uint g = d / p.group_size;
+        const uint K = p.kernel_size;
+
+        float acc = Residual[gid];
+        for (uint off = 0; off < K; off++) {
+            if (t >= off) {
+                float v = float(Hidden[size_t(t - off) * p.D + d]);
+                float bk = float(BaseKernel[(size_t(p.phase) * K + off) * p.D + d]);
+                float dk = float(DynProj[((size_t(t) * 2 + p.phase) * K + off) * groups + g]);
+                acc = fma(bk + dk, v, acc);
+            }
+        }
+        Residual[gid] = acc;
+    }
+
+    // Standard weighted RMSNorm reading FP32 residual stream -> FP16 output.
+    kernel void dflash_rmsnorm_f32_to_f16(
+        device const float* X [[buffer(0)]],
+        device const ushort* W [[buffer(1)]],
+        device half* Y [[buffer(2)]],
+        constant GlimmerNormParams& p [[buffer(3)]],
+        uint row [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint tg_size [[threads_per_threadgroup]]
+    ) {
+        if (row >= p.num_rows) return;
+        const uint D = p.hidden_size;
+        const uint is_f16 = (p.flags >> 2) & 1u;
+        const size_t base = size_t(row) * D;
+
+        float sum_sq = 0.0f;
+        for (uint d = tid; d < D; d += tg_size) {
+            float v = X[base + d];
+            sum_sq = fma(v, v, sum_sq);
+        }
+
+        threadgroup float scratch[8];
+        float sg = simd_sum(sum_sq);
+        if ((tid & 31) == 0) scratch[tid >> 5] = sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            uint nsg = (tg_size + 31) >> 5;
+            float tot = 0.0f;
+            for (uint i = 0; i < nsg; i++) tot += scratch[i];
+            scratch[0] = rsqrt(tot / float(D) + p.eps);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float inv = scratch[0];
+        for (uint d = tid; d < D; d += tg_size) {
+            Y[base + d] = half(X[base + d] * inv * load_norm_w(W, d, is_f16));
+        }
     }
 
     struct DFlashPrepParams {

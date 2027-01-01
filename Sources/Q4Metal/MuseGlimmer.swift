@@ -646,6 +646,14 @@ public final class MuseGlimmerModel: @unchecked Sendable {
                 throw Q4MetalError.invalidModel("Prefill chunk \(M) exceeds sliding-window ring margin \(cache.prefillMargin)")
             }
         }
+        if let taps = tapLayerIds, let dst = tapOut, !taps.isEmpty {
+            let (rowElems, ov1) = taps.count.multipliedReportingOverflow(by: config.hiddenSize)
+            let (totalElems, ov2) = M.multipliedReportingOverflow(by: rowElems)
+            let (neededBytes, ov3) = totalElems.multipliedReportingOverflow(by: 2)
+            guard !ov1 && !ov2 && !ov3 && dst.length >= neededBytes else {
+                throw Q4MetalError.invalidModel("tapOut buffer length (\(dst.length)) smaller than required (\(neededBytes))")
+            }
+        }
         let V = Int32(config.vocabSize)
         guard tokens.allSatisfy({ $0 >= 0 && $0 < V }) else {
             throw Q4MetalError.invalidModel("Input token ID out of range 0..<\(config.vocabSize)")

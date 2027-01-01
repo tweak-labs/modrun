@@ -552,7 +552,9 @@ public final class Qwen4Model: @unchecked Sendable {
         cache: Qwen4Cache,
         scratch: Qwen4Scratchpad,
         allLogits: Bool = false,
-        verifyCapture: Qwen4VerifyStateCapture? = nil
+        verifyCapture: Qwen4VerifyStateCapture? = nil,
+        tapLayerIds: [Int]? = nil,
+        tapOut: MTLBuffer? = nil
     ) throws {
         let M = tokens.count
         guard M > 0 && M <= scratch.maxBatch else {
@@ -563,6 +565,14 @@ public final class Qwen4Model: @unchecked Sendable {
         }
         if let vc = verifyCapture, M > vc.maxSteps {
             throw Q4MetalError.invalidModel("Verify batch size \(M) exceeds verifyCapture.maxSteps \(vc.maxSteps)")
+        }
+        if let taps = tapLayerIds, let dst = tapOut, !taps.isEmpty {
+            let (rowElems, ov1) = taps.count.multipliedReportingOverflow(by: config.hiddenSize)
+            let (totalElems, ov2) = M.multipliedReportingOverflow(by: rowElems)
+            let (neededBytes, ov3) = totalElems.multipliedReportingOverflow(by: 2)
+            guard !ov1 && !ov2 && !ov3 && dst.length >= neededBytes else {
+                throw Q4MetalError.invalidModel("tapOut buffer length (\(dst.length)) smaller than required (\(neededBytes))")
+            }
         }
         let startPos = cache.position
 
@@ -613,6 +623,20 @@ public final class Qwen4Model: @unchecked Sendable {
 
             encodeHCMix(encoder: enc, hc: layer.attnHC, scratch: scratch, M: M)
             enc.memoryBarrier(scope: .buffers)
+
+            // Capture HC-mixed attention input (`attn_mix` = `scratch.subInput`) for Qwen4 DFlash-2 drafters.
+            if let taps = tapLayerIds, let dst = tapOut, let tapIdx = taps.firstIndex(of: l) {
+                kernels.encodeDFlashCopyTap(
+                    encoder: enc,
+                    src: scratch.subInput,
+                    dst: dst,
+                    M: M,
+                    hiddenSize: config.hiddenSize,
+                    tapIdx: tapIdx,
+                    numTaps: taps.count
+                )
+                enc.memoryBarrier(scope: .buffers)
+            }
 
             switch layer.type {
             case .linearAttention:
@@ -1519,8 +1543,8 @@ public final class Qwen4Model: @unchecked Sendable {
         kernels.encodeMoERouterTopK(encoder: encoder, logits: scratch.routerLogits, topKIdx: scratch.routerTopKIdx, topKWeights: scratch.routerTopKW, M: M, config: config)
         encoder.memoryBarrier(scope: .buffers)
 
-        if M >= 64 && moe.switchGateProj.bits == 8 {
-            // Prefill: sharedDown + GPU expert-bucketed batched MoE!
+        if ((M >= 64) || (M >= 4 && config.moeIntermediateSize <= 512)) && moe.switchGateProj.bits == 8 {
+            // Verify (M=4..31, register-cached bucketed MoE) & Prefill (M>=64, NAX bucketed MoE): read each unique expert ONCE!
             kernels.encodeQuantizedLinear(encoder: encoder, x: scratch.sharedGateBuf, weight: moe.sharedDownProj, y: scratch.sharedOutBuf, M: M)
             kernels.encodeMoEBatchedPrefill(
                 encoder: encoder,

@@ -283,6 +283,9 @@ public final class Q4Kernels: @unchecked Sendable {
     // DFlash-2 speculative drafter kernels
     public let dflashCopyTap: MTLComputePipelineState
     public let dflashGroupedDynamicConv: MTLComputePipelineState
+    public let dflashHalfToFloat: MTLComputePipelineState
+    public let dflashGroupedDynamicConvAddF32: MTLComputePipelineState
+    public let dflashRMSNormF32ToF16: MTLComputePipelineState
     public let dflashPrepCtxKVCache: MTLComputePipelineState
     public let dflashPrepPropQKV: MTLComputePipelineState
     public let dflashBlockAttn: MTLComputePipelineState
@@ -404,6 +407,9 @@ public final class Q4Kernels: @unchecked Sendable {
 
         self.dflashCopyTap = try ctx.pipeline(named: "dflash_copy_tap")
         self.dflashGroupedDynamicConv = try ctx.pipeline(named: "dflash_grouped_dynamic_conv")
+        self.dflashHalfToFloat = try ctx.pipeline(named: "dflash_half_to_float")
+        self.dflashGroupedDynamicConvAddF32 = try ctx.pipeline(named: "dflash_grouped_dynamic_conv_add_f32")
+        self.dflashRMSNormF32ToF16 = try ctx.pipeline(named: "dflash_rmsnorm_f32_to_f16")
         self.dflashPrepCtxKVCache = try ctx.pipeline(named: "dflash_prep_ctx_kv_cache")
         self.dflashPrepPropQKV = try ctx.pipeline(named: "dflash_prep_prop_qkv")
         self.dflashBlockAttn = try ctx.pipeline(named: "dflash_block_attention")
@@ -574,8 +580,8 @@ public final class Q4Kernels: @unchecked Sendable {
             }
         }
 
-        // Path 1b: Dedicated TM=16 Metal 4 NAX Verify GEMM (M = 6..31 — reads target weights ONCE for DFlash-2 M=8..16!)
-        if M >= 6 && M < 32 {
+        // Path 1b: Dedicated TM=16 Metal 4 NAX Verify GEMM (M = 6..31, N >= 4096 so >=32 TGs saturate M5 Max!)
+        if M >= 6 && M < 32 && N >= 4096 {
             let nax16Pair: ScaleSpecializedPipeline? = switch weight.bits {
             case 8: q8NAXM16
             case 4: q4NAXM16
@@ -1171,7 +1177,8 @@ public final class Q4Kernels: @unchecked Sendable {
         let useTile32 = (avgHits <= 32)
         let naxGUPair = useTile32 ? (moeBatchedGateUpNAX32Q8 ?? moeBatchedGateUpNAXQ8) : moeBatchedGateUpNAXQ8
         let naxDownPair = useTile32 ? (moeBatchedDownNAX32Q8 ?? moeBatchedDownNAXQ8) : moeBatchedDownNAXQ8
-        if let naxGU = naxGUPair?.select(dtype: gateW.scales.dtype),
+        if M >= 32,
+           let naxGU = naxGUPair?.select(dtype: gateW.scales.dtype),
            let naxDown = naxDownPair?.select(dtype: downW.scales.dtype) {
             encoder.setComputePipelineState(naxGU)
             encoder.setBuffer(x, offset: 0, index: 0)
@@ -1541,7 +1548,7 @@ public final class Q4Kernels: @unchecked Sendable {
             return
         }
 
-        if M >= 5 && M < 32, K % 64 == 0, let nax16 = bf16NAXM16 {
+        if M >= 5 && M < 32 && N >= 4096, K % 64 == 0, let nax16 = bf16NAXM16 {
             var params = QLinearParams(M: UInt32(M), N: UInt32(N), K: UInt32(K), flags: flags, scaleOut: scaleOut)
             encoder.setComputePipelineState(nax16)
             encoder.setBuffer(x, offset: xOffset, index: 0)
@@ -1651,6 +1658,84 @@ public final class Q4Kernels: @unchecked Sendable {
         encoder.setBytes(&params, length: MemoryLayout<DFlashConvParams>.size, index: 4)
         encoder.dispatchThreadgroups(
             MTLSize(width: (L * hiddenSize + 255) / 256, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+    }
+
+    public func encodeDFlashHalfToFloat(
+        encoder: MTLComputeCommandEncoder,
+        src: MTLBuffer,
+        dst: MTLBuffer,
+        count: Int
+    ) {
+        var c = UInt32(count)
+        encoder.setComputePipelineState(dflashHalfToFloat)
+        encoder.setBuffer(src, offset: 0, index: 0)
+        encoder.setBuffer(dst, offset: 0, index: 1)
+        encoder.setBytes(&c, length: MemoryLayout<UInt32>.size, index: 2)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (count + 255) / 256, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+    }
+
+    public func encodeDFlashGroupedDynamicConvAddF32(
+        encoder: MTLComputeCommandEncoder,
+        hidden: MTLBuffer,
+        dynProj: MTLBuffer,
+        baseKernel: TensorView,
+        residual: MTLBuffer,
+        L: Int,
+        hiddenSize: Int,
+        kernelSize: Int,
+        groupSize: Int,
+        phase: Int
+    ) {
+        var params = DFlashConvParams(
+            L: UInt32(L),
+            D: UInt32(hiddenSize),
+            kernelSize: UInt32(kernelSize),
+            groupSize: UInt32(groupSize),
+            phase: UInt32(phase)
+        )
+        encoder.setComputePipelineState(dflashGroupedDynamicConvAddF32)
+        encoder.setBuffer(hidden, offset: 0, index: 0)
+        encoder.setBuffer(dynProj, offset: 0, index: 1)
+        encoder.setBuffer(baseKernel.buffer, offset: baseKernel.offset, index: 2)
+        encoder.setBuffer(residual, offset: 0, index: 3)
+        encoder.setBytes(&params, length: MemoryLayout<DFlashConvParams>.size, index: 4)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: (L * hiddenSize + 255) / 256, height: 1, depth: 1),
+            threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
+        )
+    }
+
+    public func encodeDFlashRMSNormF32ToF16(
+        encoder: MTLComputeCommandEncoder,
+        x: MTLBuffer,
+        xOffset: Int = 0,
+        weight: TensorView,
+        y: MTLBuffer,
+        yOffset: Int = 0,
+        M: Int,
+        hiddenSize: Int,
+        eps: Float
+    ) {
+        var flags: UInt32 = 1 // with_scale
+        if weight.dtype == .f16 { flags |= 4 }
+        var params = GlimmerNormParams(
+            numRows: UInt32(M),
+            hiddenSize: UInt32(hiddenSize),
+            flags: flags,
+            eps: eps
+        )
+        encoder.setComputePipelineState(dflashRMSNormF32ToF16)
+        encoder.setBuffer(x, offset: xOffset, index: 0)
+        encoder.setBuffer(weight.buffer, offset: weight.offset, index: 1)
+        encoder.setBuffer(y, offset: yOffset, index: 2)
+        encoder.setBytes(&params, length: MemoryLayout<GlimmerNormParams>.size, index: 3)
+        encoder.dispatchThreadgroups(
+            MTLSize(width: M, height: 1, depth: 1),
             threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1)
         )
     }

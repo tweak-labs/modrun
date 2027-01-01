@@ -1569,7 +1569,7 @@ public enum Q4BenchmarkAndVerify {
     private static func testDFlash2AndTM16NAX(ctx: MetalContext, kernels: Q4Kernels) throws {
         // 1. Dedicated TM=16 Metal 4 NAX Verify parity (M=8 and M=16 for BF16, Q8, Q4 vs CPU FP32!)
         do {
-            let N = 128, K = 256
+            let N = 4096, K = 256
             let xB = try ctx.makeBuffer(length: 16 * K * 2)
             let yB = try ctx.makeBuffer(length: 16 * N * 2)
             let xp = xB.contents().bindMemory(to: Float16.self, capacity: 16 * K)
@@ -1579,7 +1579,7 @@ public enum Q4BenchmarkAndVerify {
                 xp[i] = Float16(v); xF[i] = Float(xp[i])
             }
 
-            // BF16 M=8 and M=16
+            // BF16 M=8 and M=16 (sample 128 cols across all tiles against CPU FP32)
             let wBF = try ctx.makeBuffer(length: N * K * 2)
             let wbp = wBF.contents().bindMemory(to: UInt16.self, capacity: N * K)
             var wF = [Float](repeating: 0, count: N * K)
@@ -1599,7 +1599,7 @@ public enum Q4BenchmarkAndVerify {
                 let yp = yB.contents().bindMemory(to: Float16.self, capacity: mTest * N)
                 var maxErr: Float = 0
                 for m in 0..<mTest {
-                    for n in 0..<N {
+                    for n in stride(from: 0, to: N, by: 32) {
                         var acc: Float = 0
                         for k in 0..<K { acc += xF[m * K + k] * wF[n * K + k] }
                         maxErr = max(maxErr, abs(Float(yp[m * N + n]) - acc))
@@ -1703,6 +1703,111 @@ public enum Q4BenchmarkAndVerify {
 
         precondition(plainToks == dfToks, "DFlash-2 greedy parity mismatch! plain=\(plainToks) vs dflash2=\(dfToks)")
         print("  [PASS] muse_glimmer + DFlash-2 end-to-end greedy parity (14/14 exact tokens, drafted=\(dfStats.mtpDrafted))")
+
+        // 4. End-to-end Qwen4 + DFlash-2 Greedy Exact Parity (GDN + PLE + QSA + MoE zero-replay blit rollback!)
+        let qCfg = Qwen4Config.tinyTest(bits: 8)
+        let qModel = try SyntheticQwen4Builder.build(ctx: ctx, kernels: kernels, config: qCfg, fillRandom: true)
+        let qDraftCfg = DFlash2Config(
+            hiddenSize: qCfg.hiddenSize,
+            intermediateSize: 256,
+            numHiddenLayers: 2,
+            numAttentionHeads: 4,
+            numKeyValueHeads: 2,
+            headDim: 64,
+            vocabSize: qCfg.vocabSize,
+            rmsNormEps: 1e-6,
+            ropeTheta: 10_000_000.0,
+            blockSize: 6,
+            maskTokenId: 505,
+            targetLayerIds: [0, 2],
+            numTargetLayers: qCfg.numHiddenLayers,
+            slidingWindow: 12,
+            layerTypes: [.slidingAttention, .slidingAttention],
+            isCausal: true,
+            convKernelSize: 2,
+            convGroupSize: 16,
+            selectorRank: 32,
+            selectorTopK: 8,
+            inputEmbeddingScale: 1.0,
+            outputMultiplier: 1.0,
+            finalLogitSoftcapping: 0.0,
+            isBF16: false,
+            defaultQuant: QuantizationSpec(groupSize: 64, bits: 4, mode: "affine"),
+            layerQuantOverrides: [:]
+        )
+        let qDraftModel = try SyntheticDFlash2Builder.build(ctx: ctx, kernels: kernels, config: qDraftCfg, fillRandom: true)
+        let qTok = Qwen4Tokenizer(syntheticVocab: ["hello", "world"], family: .qwen4)
+
+        let qPlainGen = try Qwen4Generator(model: qModel, tokenizer: qTok, maxSeqLen: 64)
+        var qPlainToks: [Int32] = []
+        try qPlainGen.generate(promptTokens: prompt, maxTokens: 12, sampling: .greedy, useMTP: false) { t, _ in
+            if t >= 0 { qPlainToks.append(t) }
+        }
+        let qDFGen = try Qwen4DFlash2Generator(target: qModel, draft: qDraftModel, tokenizer: qTok, maxSeqLen: 64, prefillChunk: 16, blockSize: 6)
+        var qDFToks: [Int32] = []
+        let qDFStats = try qDFGen.generate(promptTokens: prompt, maxTokens: 12, sampling: .greedy) { t, _ in
+            if t >= 0 { qDFToks.append(t) }
+        }
+        precondition(qPlainToks == qDFToks, "Qwen4 DFlash-2 greedy parity mismatch! plain=\(qPlainToks) vs dflash2=\(qDFToks)")
+        print("  [PASS] qwen4 + DFlash-2 end-to-end greedy parity (GDN/PLE zero-replay blit, 12/12 exact tokens, drafted=\(qDFStats.mtpDrafted))")
+
+        // 5. Qwen4 + DFlash-2 ContinuousBatchScheduler (solo DFlash-2 + concurrent fallback isolation)
+        let qSched = try ContinuousBatchScheduler(
+            riverModel: .qwen4(qModel),
+            tokenizer: qTok,
+            maxSlots: 2,
+            maxSeqLen: 64,
+            prefillChunkSize: 16,
+            useSoloMTP: true,
+            usePrefixCache: true,
+            dflashDraft: qDraftModel,
+            dflashBlockSize: 6
+        )
+        let soloDone = DispatchSemaphore(value: 0)
+        final class SoloBox: @unchecked Sendable { var toks: [Int32] = []; var drafted = 0 }
+        let soloBox = SoloBox()
+        try qSched.submit(BatchRequest(
+            id: "qwen4-df-solo",
+            promptTokens: prompt,
+            maxTokens: 12,
+            sampling: .greedy,
+            onToken: { t, _ in if t >= 0 { soloBox.toks.append(t) }; return true },
+            onFinish: { res in
+                switch res {
+                case .success(let st):
+                    soloBox.drafted = st.mtpDrafted
+                case .failure(let err):
+                    preconditionFailure("Qwen4 DFlash-2 solo scheduler error: \(err)")
+                }
+                soloDone.signal()
+            }
+        ))
+        soloDone.wait()
+        precondition(soloBox.toks == qPlainToks && soloBox.drafted > 0, "Qwen4 DFlash-2 scheduler solo parity mismatch!")
+
+        let multiGrp = DispatchGroup()
+        final class MultiBox: @unchecked Sendable { let lock = NSLock(); var ok = 0 }
+        let multiBox = MultiBox()
+        for r in 0..<4 {
+            multiGrp.enter()
+            try qSched.submit(BatchRequest(
+                id: "qwen4-df-multi-\(r)",
+                promptTokens: prompt + [Int32(20 + r)],
+                maxTokens: 6,
+                sampling: .greedy,
+                onToken: { _, _ in true },
+                onFinish: { res in
+                    if case .success(let st) = res, st.generatedTokens == 6 {
+                        multiBox.lock.lock(); multiBox.ok += 1; multiBox.lock.unlock()
+                    }
+                    multiGrp.leave()
+                }
+            ))
+        }
+        multiGrp.wait()
+        qSched.shutdown()
+        precondition(multiBox.ok == 4)
+        print("  [PASS] qwen4 + DFlash-2 ContinuousBatchScheduler (solo parity drafted=\(soloBox.drafted) + 4 concurrent clients isolated)")
     }
 
     private static func testSecurityHardening(ctx: MetalContext, kernels: Q4Kernels) throws {
@@ -1818,6 +1923,36 @@ public enum Q4BenchmarkAndVerify {
         do { _ = try DFlash2Config.load(from: tmpSecDir) } catch { rejectedOverflowMask = true }
         precondition(rejectedOverflowMask, "Int32-overflow mask_token_id in DFlash2Config was NOT rejected!")
 
-        print("  [PASS] security_hardening (draft compat, OOB layer IDs, dup tools, config traps, prompt injection, parser DoS caps, ring guard)")
+        let badTapOverflowCfg = #"{"num_hidden_layers":5,"num_target_layers":40,"dflash_config":{"target_layer_ids":[9223372036854775807]}}"#
+        try Data(badTapOverflowCfg.utf8).write(to: tmpSecDir.appendingPathComponent("config.json"))
+        var rejectedTapOverflow = false
+        do { _ = try DFlash2Config.load(from: tmpSecDir) } catch { rejectedTapOverflow = true }
+        precondition(rejectedTapOverflow, "Int.max target_layer_ids overflow trap in DFlash2Config was NOT rejected!")
+
+        // 8. Undersized tapOut buffer must be rejected before GPU dflash_copy_tap OOB write (Qwen4 & Muse Glimmer)
+        let tinyTapBuf = try ctx.makeBuffer(length: 16)
+        var rejectedGlimmerTap = false
+        do {
+            let gCache = try MuseGlimmerCache(ctx: ctx, config: targetCfg, maxSeqLen: 32, prefillMargin: 8)
+            let gScratch = try MuseGlimmerScratchpad(ctx: ctx, config: targetCfg, maxBatch: 8, maxLogitsBatch: 8)
+            try targetModel.forward(tokens: [1, 2, 3, 4], cache: gCache, scratch: gScratch, tapLayerIds: [0, 1], tapOut: tinyTapBuf)
+        } catch {
+            rejectedGlimmerTap = true
+        }
+        precondition(rejectedGlimmerTap, "Undersized tapOut buffer in MuseGlimmerModel.forward was NOT rejected!")
+
+        let qSecCfg = Qwen4Config.tinyTest(bits: 8)
+        let qSecModel = try SyntheticQwen4Builder.build(ctx: ctx, kernels: kernels, config: qSecCfg, fillRandom: false)
+        var rejectedQwenTap = false
+        do {
+            let qCache = try Qwen4Cache(ctx: ctx, config: qSecCfg, maxSeqLen: 32)
+            let qScratch = try Qwen4Scratchpad(ctx: ctx, config: qSecCfg, maxBatch: 8, maxSeqLen: 32)
+            try qSecModel.forward(tokens: [1, 2, 3, 4], cache: qCache, scratch: qScratch, tapLayerIds: [1, 3], tapOut: tinyTapBuf)
+        } catch {
+            rejectedQwenTap = true
+        }
+        precondition(rejectedQwenTap, "Undersized tapOut buffer in Qwen4Model.forward was NOT rejected!")
+
+        print("  [PASS] security_hardening (draft compat, OOB layer IDs, dup tools, config/Int.max traps, tapOut bounds, prompt injection, parser DoS caps, ring guard)")
     }
 }

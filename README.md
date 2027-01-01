@@ -3,7 +3,7 @@
 Zero-dependency Swift 6 + Metal 4 inference engine for Apple Silicon (optimized for M5 Max Neural Accelerators), created by [modrun](https://huggingface.co/modrun) at [TweakLabs](https://tweaklabs.org).
 
 Built natively for two Apple Silicon model families:
-- **Swift-Qwen4-35B-A3B** MLX checkpoints (8-bit, 6-bit, and 4-bit) with All-GPU Chained Q8-MTP speculative decoding, Chunk-64 UT-Transform Gated DeltaNet, and lazy `mmap` PLE shards
+- **Swift-Qwen4-35B-A3B** MLX checkpoints (8-bit, 6-bit, and 4-bit) with All-GPU Chained Q8-MTP **and DFlash-2** (`--draft`) speculative decoding, Chunk-64 UT-Transform Gated DeltaNet, expert-bucketed MoE verify, and lazy `mmap` PLE shards
 - **Muse Glimmer 1.5 30B** (raw Meta BF16 safetensors and 8-bit / 6-bit / 4-bit MLX checkpoints) with **DFlash-2** block-diffusion speculative decoding (`--draft`), `TM=16` Metal 4 NAX verify kernels, sliding-window ring KV cache (`39` local + `13` global NoPE layers), and Muse Spark Open reasoning + `<atem:function_calls>` tool calling
 
 Core capabilities:
@@ -25,18 +25,18 @@ Core capabilities:
 From Hugging Face ([`modrun/river`](https://huggingface.co/modrun/river)):
 
 ```bash
-hf download modrun/river --local-dir ./river-v0.2.0
-cd river-v0.2.0
+hf download modrun/river --local-dir ./river-v0.2.1
+cd river-v0.2.1
 # Verify checksum (optional)
-shasum -a 256 -c river-v0.2.0-macos-arm64.tar.gz.sha256
-tar -xzf river-v0.2.0-macos-arm64.tar.gz
+shasum -a 256 -c river-v0.2.1-macos-arm64.tar.gz.sha256
+tar -xzf river-v0.2.1-macos-arm64.tar.gz
 # Remove macOS Gatekeeper quarantine flag on unsigned binaries
 xattr -d com.apple.quarantine river
 # Install to PATH (optional)
 mv river /usr/local/bin/river
 ```
 
-Or download `river-v0.2.0-macos-arm64.tar.gz` (and its `.sha256` checksum) from the [Releases](https://github.com/tweak-labs/river/releases) page and run the same checksum, extract, and quarantine steps.
+Or download `river-v0.2.1-macos-arm64.tar.gz` (and its `.sha256` checksum) from the [Releases](https://github.com/tweak-labs/river/releases) page and run the same checksum, extract, and quarantine steps.
 
 > **Note:** macOS Gatekeeper flags browser-downloaded unsigned binaries until you run `xattr -d com.apple.quarantine river` (or build locally from source below).
 
@@ -57,7 +57,7 @@ cp .build/release/river /usr/local/bin/river
 ### 1. Run self-tests & benchmarks
 
 ```bash
-river test    # 34 CPU-vs-GPU numerical, DFlash-2, tool-calling, concurrency, & security self-tests
+river test    # 36 CPU-vs-GPU numerical, DFlash-2, tool-calling, concurrency, & security self-tests
 river bench   # Microbenchmarks + full 40-layer Qwen4-35B-A3B benchmark
 ```
 
@@ -75,6 +75,14 @@ river run ./models/Swift-Qwen4-35B-A3B-MLX-8bit \
   --prompt "Explain Apple Silicon unified memory bandwidth." \
   --effort low \
   --max-tokens 1024
+
+# Optional: pair with 8-bit MLX DFlash-2 drafter (193 tok/s JSON, 134 tok/s @ 64K+)
+hf download modrun/Qwen4-35B-A3B-Dflash2-MLX-8bit \
+  --local-dir ./models/Qwen4-35B-A3B-Dflash2-MLX-8bit
+river run ./models/Swift-Qwen4-35B-A3B-MLX-8bit \
+  --draft ./models/Qwen4-35B-A3B-Dflash2-MLX-8bit \
+  --prompt "Write a Python LRU cache class." \
+  --effort off
 ```
 
 ### 3. Run Muse Glimmer 1.5 30B (8-bit MLX or Raw BF16) + DFlash-2
@@ -208,9 +216,9 @@ river serve ./models/Swift-Qwen4-35B-A3B-MLX-8bit --ctx 32768 --max-slots 8
 - **`--max-tokens <n>`** (default: `32768`, max `1048576`): Maximum output tokens per turn.
 - **`--effort <xhigh|high|medium|low|off>`** (default: `xhigh`): Controls reasoning depth. Use `off` for instant non-reasoning replies or `low`/`medium`/`high`/`xhigh` for complex coding and math. In `river serve`, clients can override `reasoning_effort` per request.
 - **`--temp <f>` / `--top-p <f>` / `--top-k <n>`** (defaults: `1.0` / `0.95` / `20` Qwen4 or `64` Muse Glimmer): Sampling parameters. Set `--temp 0` for deterministic greedy decoding.
-- **`--draft <dflash2-dir>` / `--draft-block-size <2..16>`** (Muse Glimmer 1.5, default block size `8`): Enables lossless DFlash-2 speculative decoding (`block=16` peaks on structured coding/JSON; `block=8` balances mixed/sampled output).
+- **`--draft <dflash2-dir>` / `--draft-block-size <2..16>`** (Muse Glimmer 1.5 and Swift-Qwen4-35B-A3B; defaults to the drafter's `config.json` `block_size` — `8` on Qwen4, `8`/`16` on Muse Glimmer): Enables lossless DFlash-2 speculative decoding in both `river run` and `river serve` (solo-client mode).
 - **`--system <text>`** (`run` only): Sets a system prompt for single-shot or interactive REPL sessions. Type `/clear` inside the REPL to reset conversation history and prefix cache, or `exit` to quit.
-- **`--max-slots <1..8>`** (`serve` only, default: `4`): Number of concurrent continuous-batching GPU slots. When 1 request is active, `river` runs Solo-MTP (Qwen4) or Solo-DFlash2 (Muse Glimmer); when 2+ requests arrive, it switches seamlessly to batched decoding sharing one weight read.
+- **`--max-slots <1..8>`** (`serve` only, default: `4`): Number of concurrent continuous-batching GPU slots. When 1 request is active, `river` runs Solo-DFlash2 (if `--draft` is set) or Solo-MTP (Qwen4); when 2+ requests arrive, it switches seamlessly to batched decoding sharing one weight read.
 - **`--no-mtp`**: Disables speculative decoding (`Q8-MTP` on Qwen4 or `Solo-DFlash2` on Muse Glimmer).
 - **`--no-prefix-cache`** (`serve` only): Disables cross-request prefix prompt caching and immediately zeroes KV/GDN state after every request (recommended for multi-tenant servers).
 - **`--host <ip>` / `--port <n>` / `--cors-origin <origin>`** (`serve` only): Configure bind address (default `127.0.0.1`), port (default `8080`), and optional single-origin CORS header for browser UIs.
@@ -235,6 +243,32 @@ All Muse Glimmer 1.5 numbers below were measured locally on Apple M5 Max (128 GB
 
 - **Zero-copy `mmap` load:** **`0.090 s`** for 31.7 GB 8-bit MLX (`1.23–1.27 s` with DFlash-2 drafter); `3.91 s` for 59 GB raw BF16.
 - **Warm Metal 4 NAX prefill (8-bit MLX):** **`606.2 tok/s`** at ~1K (`1,105` tok) · **`437.3 tok/s`** at ~4K (`3,985` tok); raw BF16 warm prefill **`558.9 tok/s`** at `1,405` tok.
+- **4-bit MLX + 4-bit DFlash-2 (`block=16`, `--effort off`, greedy):** **`131.6 tok/s`** JSON (`81.7%` accept) · **`43.5 tok/s`** at `4K` context (`2.02×` vs `21.5 tok/s` plain) · **`37.9 tok/s`** at `16K` context (`1.97×` vs `19.2 tok/s` plain).
+
+### Swift-Qwen4-35B-A3B + DFlash-2 & Long-Context Scaling (8-Bit MLX, 31 Dec 2026)
+
+Measured locally on Apple M5 Max (128 GB, Metal 4 NAX, `--temp 0` greedy) on `ukisai/Swift-Qwen4-35B-A3B-MLX-8bit` paired with `RadixArk/Qwen4-35B-A3B-Dflash2` (`block=8`, Apache 2.0) and 16-byte-aligned 8-bit (`524 MiB`) / 4-bit (`402 MiB`) MLX conversions (FP32 residual stream + fused dynamic-conv add + `M >= 4` expert-bucketed MoE):
+
+**Short-context workloads (512 output tokens, greedy):**
+
+| Workload | Plain (`M=1`) | Built-in Q8-MTP (`K=4`) | DFlash-2 BF16 (`754 MiB`) | DFlash-2 **8-bit MLX (`524 MiB`)** | DFlash-2 **4-bit MLX (`402 MiB`)** |
+|---|---:|---:|---:|---:|---:|
+| **JSON** (`--effort off`) | `90.7 tok/s` | `177.9 tok/s` (`84.8%`) | `177.9 tok/s` (`81.5%`) | **`193.2 tok/s`** (`81.5%`) | **`194.6 tok/s`** (`81.5%`) |
+| **Python LRU** (`--effort off`) | `85.6 tok/s` | `88.5 tok/s` (`43.9%`) | `106.9 tok/s` (`42.7%`) | **`124.2 tok/s`** (`42.7%`) | `119.8 tok/s` (`42.7%`) |
+| **Math** (`--effort low`) | `90.6 tok/s` | **`156.8 tok/s`** (`74.2%`) | `137.4 tok/s` (`57.0%`) | `151.5 tok/s` (`57.0%`) | `143.6 tok/s` (`54.1%`) |
+
+**Realistic long-context codebase prompts (`4K → 128K+`, real Swift source files, `--temp 0 --effort off`, 256 output tokens):**
+
+| Prompt Context & Task | Plain (`M=1`) | Built-in Q8-MTP (`K=4`) | DFlash-2 **8-bit MLX** (`block=8`) | Prefill (`Q8-MTP` vs `DF2-Q8`) |
+|---|---:|---:|---:|---:|
+| **4K** (`3,979 tok`, distant recall @ pos ~20) | `48.0 tok/s` | **`109.3 tok/s`** (`70.4%`) | `61.9 tok/s` (`25.6%`) | `1,470` vs `1,459 tok/s` |
+| **16K** (`15,209 tok`, distant recall @ pos ~20) | `49.3 tok/s` | **`74.5 tok/s`** (`62.6%`) | `71.4 tok/s` (`31.5%`) | `1,575` vs `1,533 tok/s` |
+| **16K** (`14,694 tok`, recent-2K code summary) | `47.6 tok/s` | **`106.3 tok/s`** (`75.8%`) | `93.6 tok/s` (`50.9%`, **1.97×** plain) | `1,353` vs `1,343 tok/s` |
+| **32K** (`29,913 tok`, distant recall @ pos ~20) | `48.5 tok/s` | **`105.1 tok/s`** (`71.9%`) | `84.0 tok/s` (`40.6%`, **1.73×** plain) | `1,444` vs `1,438 tok/s` |
+| **64K+** (`68,422 tok`, recent-2K code summary) | `47.6 tok/s` | `122.3 tok/s` (`92.2%`) | **`133.6 tok/s`** (`77.4%`, **2.81×** plain) | `1,348` vs `1,350 tok/s` |
+| **128K+** (`134,025 tok`, recent-2K code summary) | `42.0 tok/s` | `47.3 tok/s` (`62.0%`) | **`62.5 tok/s`** (`34.4%`, **1.49×** plain) | `890` vs `944 tok/s` |
+
+- **Takeaway for Qwen4-35B-A3B:** **DFlash-2 (`8-bit MLX`)** preserves 100% of BF16's acceptance counts at 30% lower memory, adds `< 1–2.6%` prefill overhead via tail-only `tapStart` slicing, and wins on short/medium coding & JSON (**`193.2 tok/s`** JSON, **`124.2 tok/s`** Python) as well as very long **`64K+` (`133.6 tok/s`)** and **`128K+` (`62.5 tok/s`)** recent-file coding contexts where its constant `10 MiB` `2,048`-token ring cache avoids scanning `134K` draft KV entries. **Built-in Q8-MTP** wins on distant-recall prompts whose answer sits far outside DFlash-2's `2,048`-token sliding window (`4K–32K` distant recall: **`105–109 tok/s`**).
 
 ### Swift-Qwen4-35B-A3B (8-Bit MLX, 19 Dec 2026)
 

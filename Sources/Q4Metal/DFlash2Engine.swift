@@ -121,6 +121,9 @@ public struct DFlash2Config: Sendable {
 
         let targetLayerIds: [Int]
         if let rawIds = dflash["target_layer_ids"] as? [NSNumber], !rawIds.isEmpty {
+            guard rawIds.count <= 32 else {
+                throw Q4MetalError.invalidModel("Invalid DFlash-2 config.json: target_layer_ids count \(rawIds.count) exceeds 32")
+            }
             targetLayerIds = rawIds.map { $0.intValue }
         } else {
             targetLayerIds = [1, 13, 25, 37, 49]
@@ -146,6 +149,10 @@ public struct DFlash2Config: Sendable {
             }
         }
 
+        let maxTapId = targetLayerIds.max() ?? 0
+        let defaultNumTargetLayers = max(40, min(max(maxTapId, 0), 254) + 2)
+        let numTargetLayers = intVal("num_target_layers", intVal("num_target_layers", defaultNumTargetLayers, in: dflash), in: root)
+
         let rawMaskId = intVal("mask_token_id", 201_818, in: dflash)
         guard let maskTokenId = Int32(exactly: rawMaskId) else {
             throw Q4MetalError.invalidModel("Invalid DFlash-2 config.json: mask_token_id out of Int32 range: \(rawMaskId)")
@@ -164,7 +171,7 @@ public struct DFlash2Config: Sendable {
             blockSize: intVal("block_size", intVal("block_size", 16, in: root), in: dflash),
             maskTokenId: maskTokenId,
             targetLayerIds: targetLayerIds,
-            numTargetLayers: intVal("num_target_layers", 52),
+            numTargetLayers: numTargetLayers,
             slidingWindow: intVal("sliding_window", 2048),
             layerTypes: layerTypes,
             isCausal: boolVal("is_causal", false),
@@ -300,7 +307,7 @@ public final class DFlash2Scratchpad: @unchecked Sendable {
     public let maxBlock: Int
     public let maxCtxChunk: Int
     public let tokenIds: MTLBuffer        // [maxBlock] Int32
-    public let hidden: MTLBuffer          // [maxBlock, D] FP16
+    public let hidden: MTLBuffer          // [maxBlock, D] FP32 residual stream (matches BF16 dynamic range)
     public let hNorm: MTLBuffer           // [maxBlock, D] FP16
     public let convDynProj: MTLBuffer     // [maxBlock, 2 * K * groups] FP16
     public let convBuf: MTLBuffer         // [maxBlock, D] FP16
@@ -333,7 +340,7 @@ public final class DFlash2Scratchpad: @unchecked Sendable {
         let convProjDim = 2 * config.convKernelSize * groups
 
         tokenIds = try ctx.makeBuffer(length: L * 4)
-        hidden = try ctx.makeBuffer(length: L * D * 2)
+        hidden = try ctx.makeBuffer(length: L * D * 4)
         hNorm = try ctx.makeBuffer(length: L * D * 2)
         convDynProj = try ctx.makeBuffer(length: L * convProjDim * 2)
         convBuf = try ctx.makeBuffer(length: L * D * 2)
@@ -526,6 +533,27 @@ public final class DFlash2Model: @unchecked Sendable {
         }
     }
 
+    /// Strictly validates that this DFlash-2 drafter matches a Qwen4 target model (`attn_mix` tapped at layers `id + 1`).
+    public func validateCompatibility(with target: Qwen4Model) throws {
+        guard config.hiddenSize == target.config.hiddenSize else {
+            throw Q4MetalError.invalidModel("DFlash-2 hidden_size (\(config.hiddenSize)) does not match Qwen4 target (\(target.config.hiddenSize))")
+        }
+        guard config.vocabSize == target.config.vocabSize else {
+            throw Q4MetalError.invalidModel("DFlash-2 vocab_size (\(config.vocabSize)) does not match Qwen4 target (\(target.config.vocabSize))")
+        }
+        for lid in config.targetLayerIds {
+            let tapLayer = lid + 1
+            guard tapLayer >= 0 && tapLayer < target.config.numHiddenLayers else {
+                throw Q4MetalError.invalidModel("DFlash-2 Qwen4 tap layer \(tapLayer) (target_layer_id \(lid) + 1) out of bounds 0..<\(target.config.numHiddenLayers)")
+            }
+        }
+    }
+
+    /// Returns the 0-based Qwen4 decoder layer indices whose `attn_mix` input corresponds to `target_layer_ids` (`id + 1`).
+    public var qwen4AttnMixTapLayers: [Int] {
+        config.targetLayerIds.map { $0 + 1 }
+    }
+
     /// Ingests `S` verified target context hidden-state slices from `tapBuffer` (`[S, numTaps * D]`) into `cache`.
     public func ingestContext(
         tapBuffer: MTLBuffer,
@@ -609,6 +637,32 @@ public final class DFlash2Model: @unchecked Sendable {
         temperature: Float,
         sampler: Sampler
     ) throws -> Proposal {
+        try propose(
+            anchorToken: anchorToken,
+            blockSize: blockSize,
+            pendingTapBuffer: pendingTapBuffer,
+            pendingCtxCount: pendingCtxCount,
+            targetEmbed: target.embedTokens,
+            targetLMHead: target.lmHead,
+            cache: cache,
+            scratch: scratch,
+            temperature: temperature,
+            sampler: sampler
+        )
+    }
+
+    public func propose(
+        anchorToken: Int32,
+        blockSize: Int,
+        pendingTapBuffer: MTLBuffer?,
+        pendingCtxCount: Int,
+        targetEmbed: LinearWeight,
+        targetLMHead: LinearWeight,
+        cache: DFlash2Cache,
+        scratch: DFlash2Scratchpad,
+        temperature: Float,
+        sampler: Sampler
+    ) throws -> Proposal {
         let L = min(blockSize, scratch.maxBlock)
         guard L >= 2 else {
             return Proposal(draftTokens: [], candidateIds: [], candidateProbs: [])
@@ -649,7 +703,9 @@ public final class DFlash2Model: @unchecked Sendable {
         tokPtr[0] = anchorToken
         for i in 1..<L { tokPtr[i] = config.maskTokenId }
 
-        kernels.encodeEmbedLookupWeight(encoder: enc, tokenIds: scratch.tokenIds, embed: target.embedTokens, out: scratch.hidden, M: L, hiddenSize: D)
+        kernels.encodeEmbedLookupWeight(encoder: enc, tokenIds: scratch.tokenIds, embed: targetEmbed, out: scratch.hNorm, M: L, hiddenSize: D)
+        enc.memoryBarrier(scope: .buffers)
+        kernels.encodeDFlashHalfToFloat(encoder: enc, src: scratch.hNorm, dst: scratch.hidden, count: L * D)
         enc.memoryBarrier(scope: .buffers)
 
         let attnScale = 1.0 / sqrt(Float(config.headDim))
@@ -681,10 +737,10 @@ public final class DFlash2Model: @unchecked Sendable {
                 enc.memoryBarrier(scope: .buffers)
             }
 
-            // 3b. Pre-attention RMSNorm -> attention_conv.prepare
-            kernels.encodeGlimmerRMSNorm(
+            // 3b. Pre-attention RMSNorm (FP32 residual -> FP16) -> attention_conv.prepare
+            kernels.encodeDFlashRMSNormF32ToF16(
                 encoder: enc, x: scratch.hidden, weight: layer.inputLayernorm, y: scratch.hNorm,
-                M: L, hiddenSize: D, eps: config.rmsNormEps, centered: false, addToResidual: false
+                M: L, hiddenSize: D, eps: config.rmsNormEps
             )
             enc.memoryBarrier(scope: .buffers)
             kernels.encodeLinear(encoder: enc, x: scratch.hNorm, weight: layer.attentionConv.kernelProj, y: scratch.convDynProj, M: L)
@@ -735,22 +791,20 @@ public final class DFlash2Model: @unchecked Sendable {
             )
             enc.memoryBarrier(scope: .buffers)
 
-            // 3d. o_proj -> attention_conv.finish -> residual add
+            // 3d. o_proj -> fused attention_conv.finish + FP32 residual add
             kernels.encodeLinear(encoder: enc, x: scratch.attnOut, weight: layer.oProj, y: scratch.subOut, M: L)
             enc.memoryBarrier(scope: .buffers)
-            kernels.encodeDFlashGroupedDynamicConv(
+            kernels.encodeDFlashGroupedDynamicConvAddF32(
                 encoder: enc, hidden: scratch.subOut, dynProj: scratch.convDynProj, baseKernel: layer.attentionConv.baseKernel,
-                out: scratch.convBuf, L: L, hiddenSize: D,
+                residual: scratch.hidden, L: L, hiddenSize: D,
                 kernelSize: config.convKernelSize, groupSize: config.convGroupSize, phase: 1
             )
             enc.memoryBarrier(scope: .buffers)
-            kernels.encodeAdd2Out(encoder: enc, a: scratch.hidden, b: scratch.convBuf, out: scratch.hidden, count: L * D)
-            enc.memoryBarrier(scope: .buffers)
 
-            // 3e. Post-attention RMSNorm -> mlp_conv.prepare -> SwiGLU MLP -> mlp_conv.finish -> residual add
-            kernels.encodeGlimmerRMSNorm(
+            // 3e. Post-attention RMSNorm (FP32 residual -> FP16) -> mlp_conv.prepare -> SwiGLU MLP -> fused mlp_conv.finish + FP32 residual add
+            kernels.encodeDFlashRMSNormF32ToF16(
                 encoder: enc, x: scratch.hidden, weight: layer.postAttentionLayernorm, y: scratch.hNorm,
-                M: L, hiddenSize: D, eps: config.rmsNormEps, centered: false, addToResidual: false
+                M: L, hiddenSize: D, eps: config.rmsNormEps
             )
             enc.memoryBarrier(scope: .buffers)
             kernels.encodeLinear(encoder: enc, x: scratch.hNorm, weight: layer.mlpConv.kernelProj, y: scratch.convDynProj, M: L)
@@ -770,27 +824,25 @@ public final class DFlash2Model: @unchecked Sendable {
             kernels.encodeLinear(encoder: enc, x: scratch.mlpGate, weight: layer.mlpDownProj, y: scratch.subOut, M: L)
             enc.memoryBarrier(scope: .buffers)
 
-            kernels.encodeDFlashGroupedDynamicConv(
+            kernels.encodeDFlashGroupedDynamicConvAddF32(
                 encoder: enc, hidden: scratch.subOut, dynProj: scratch.convDynProj, baseKernel: layer.mlpConv.baseKernel,
-                out: scratch.convBuf, L: L, hiddenSize: D,
+                residual: scratch.hidden, L: L, hiddenSize: D,
                 kernelSize: config.convKernelSize, groupSize: config.convGroupSize, phase: 1
             )
             enc.memoryBarrier(scope: .buffers)
-            kernels.encodeAdd2Out(encoder: enc, a: scratch.hidden, b: scratch.convBuf, out: scratch.hidden, count: L * D)
-            enc.memoryBarrier(scope: .buffers)
         }
 
-        // 4. Final RMSNorm on draft positions `1 ..< L` (logits_start = 1) -> shared target lm_head + selector hidden_projection
-        kernels.encodeGlimmerRMSNorm(
+        // 4. Final RMSNorm on draft positions `1 ..< L` (logits_start = 1, FP32 row stride = D * 4) -> shared target lm_head + selector hidden_projection
+        kernels.encodeDFlashRMSNormF32ToF16(
             encoder: enc,
-            x: scratch.hidden, xOffset: D * 2,
+            x: scratch.hidden, xOffset: D * 4,
             weight: finalNorm,
             y: scratch.hNorm, yOffset: 0,
-            M: numDrafts, hiddenSize: D, eps: config.rmsNormEps, centered: false, addToResidual: false
+            M: numDrafts, hiddenSize: D, eps: config.rmsNormEps
         )
         enc.memoryBarrier(scope: .buffers)
 
-        kernels.encodeLinear(encoder: enc, x: scratch.hNorm, weight: target.lmHead, y: scratch.logits, M: numDrafts)
+        kernels.encodeLinear(encoder: enc, x: scratch.hNorm, weight: targetLMHead, y: scratch.logits, M: numDrafts)
         kernels.encodeLinear(encoder: enc, x: scratch.hNorm, weight: selectorHiddenProj, y: scratch.selectorHidden, M: numDrafts)
         if config.outputMultiplier != 1.0 || config.finalLogitSoftcapping > 0 {
             enc.memoryBarrier(scope: .buffers)
@@ -1205,7 +1257,7 @@ public final class MuseGlimmerDFlash2Generator: @unchecked Sendable {
         self.targetCache = try MuseGlimmerCache(ctx: target.ctx, config: target.config, maxSeqLen: maxSeqLen, prefillMargin: max(prefillChunk, bs))
         self.targetScratch = try MuseGlimmerScratchpad(ctx: target.ctx, config: target.config, maxBatch: max(prefillChunk, bs), maxLogitsBatch: max(16, bs))
         self.draftCache = try DFlash2Cache(ctx: target.ctx, config: draft.config, maxSeqLen: maxSeqLen)
-        self.draftScratch = try DFlash2Scratchpad(ctx: target.ctx, config: draft.config, maxBlock: bs, maxCtxChunk: prefillChunk)
+        self.draftScratch = try DFlash2Scratchpad(ctx: target.ctx, config: draft.config, maxBlock: bs, maxCtxChunk: max(prefillChunk, bs))
     }
 
     @discardableResult
@@ -1332,6 +1384,206 @@ public final class MuseGlimmerDFlash2Generator: @unchecked Sendable {
 
                 // Zero-cost KV rollback: simply rewind targetCache.position!
                 targetCache.position = startPos + accepted + 1
+                pendingCtxCount = accepted + 1
+
+                var stopped = false
+                for j in 0..<accepted {
+                    if !emit(proposal.draftTokens[j]) {
+                        stopped = true
+                        break
+                    }
+                }
+                if stopped { break }
+                if !emit(bonus) { break }
+                anchor = bonus
+            }
+        }
+
+        let tail = tokenizer.flushPendingUTF8()
+        if !tail.isEmpty { onToken(-1, tail) }
+
+        let decodeSec = Double(DispatchTime.now().uptimeNanoseconds - tDecode0) / 1e9
+        return GenerationStats(
+            promptTokens: P,
+            generatedTokens: generated.count,
+            prefillSeconds: prefillSec,
+            decodeSeconds: decodeSec,
+            mtpDrafted: totalDrafted,
+            mtpAccepted: totalAccepted
+        )
+    }
+}
+
+// MARK: - Qwen4 + DFlash-2 Single-Request Generator (Zero-Replay GDN/Conv/PLE Blit Rollback!)
+
+public final class Qwen4DFlash2Generator: @unchecked Sendable {
+    public let target: Qwen4Model
+    public let draft: DFlash2Model
+    public let tokenizer: Qwen4Tokenizer
+    public let targetCache: Qwen4Cache
+    public let targetScratch: Qwen4Scratchpad
+    public let verifyCapture: Qwen4VerifyStateCapture
+    public let draftCache: DFlash2Cache
+    public let draftScratch: DFlash2Scratchpad
+    public let blockSize: Int
+
+    public init(
+        target: Qwen4Model,
+        draft: DFlash2Model,
+        tokenizer: Qwen4Tokenizer,
+        maxSeqLen: Int = 8192,
+        prefillChunk: Int = 512,
+        blockSize: Int? = nil
+    ) throws {
+        try draft.validateCompatibility(with: target)
+        let bs = max(2, min(blockSize ?? draft.config.blockSize, 16))
+        self.target = target
+        self.draft = draft
+        self.tokenizer = tokenizer
+        self.blockSize = bs
+        self.targetCache = try Qwen4Cache(ctx: target.ctx, config: target.config, maxSeqLen: maxSeqLen)
+        self.targetScratch = try Qwen4Scratchpad(ctx: target.ctx, config: target.config, maxBatch: max(prefillChunk, bs), maxSeqLen: maxSeqLen)
+        self.verifyCapture = try Qwen4VerifyStateCapture(ctx: target.ctx, config: target.config, maxSteps: max(8, bs))
+        self.draftCache = try DFlash2Cache(ctx: target.ctx, config: draft.config, maxSeqLen: maxSeqLen)
+        self.draftScratch = try DFlash2Scratchpad(ctx: target.ctx, config: draft.config, maxBlock: bs, maxCtxChunk: max(prefillChunk, bs))
+    }
+
+    @discardableResult
+    public func generate(
+        promptTokens: [Int32],
+        maxTokens: Int = 32_768,
+        sampling: SamplingParams = .qwen4Default,
+        onToken: (Int32, String) -> Void
+    ) throws -> GenerationStats {
+        guard !promptTokens.isEmpty else {
+            throw Q4MetalError.invalidModel("Prompt cannot be empty")
+        }
+        guard promptTokens.count + blockSize + 2 < targetCache.maxSeqLen else {
+            throw Q4MetalError.invalidModel("Prompt length \(promptTokens.count) exceeds maxSeqLen \(targetCache.maxSeqLen)")
+        }
+
+        tokenizer.resetStreamState()
+        targetCache.reset()
+        let P = promptTokens.count
+        let keepTail = draftCache.isRing ? draftCache.capacity : P
+        let tapStart = max(0, P - keepTail)
+        draftCache.reset(startOffset: tapStart)
+
+        let sampler = Sampler(seed: sampling.seed)
+        let V = target.config.vocabSize
+        let D = target.config.hiddenSize
+        let tapLayers = draft.qwen4AttnMixTapLayers
+        let tapRowBytes = tapLayers.count * D * 2
+        let targetEmbed = LinearWeight.quantized(target.embedTokens)
+        let targetLMHead = LinearWeight.quantized(target.lmHead)
+
+        // 1. Chunked Target Prefill + ingest tail `attn_mix` taps into DFlash-2 context cache
+        let tPrefill0 = DispatchTime.now().uptimeNanoseconds
+        var offset = 0
+        while offset < P {
+            let chunkEnd = min(offset + targetScratch.maxBatch, P)
+            let chunk = Array(promptTokens[offset..<chunkEnd])
+            let needTaps = (chunkEnd > tapStart)
+            try target.forward(
+                tokens: chunk,
+                cache: targetCache,
+                scratch: targetScratch,
+                allLogits: false,
+                tapLayerIds: needTaps ? tapLayers : nil,
+                tapOut: needTaps ? draftScratch.tapBuffer : nil
+            )
+            if needTaps {
+                let sliceStartInChunk = max(0, tapStart - offset)
+                let sliceCount = chunk.count - sliceStartInChunk
+                try draft.ingestContext(
+                    tapBuffer: draftScratch.tapBuffer,
+                    tapOffsetBytes: sliceStartInChunk * tapRowBytes,
+                    count: sliceCount,
+                    cache: draftCache,
+                    scratch: draftScratch
+                )
+            }
+            offset = chunkEnd
+        }
+        let prefillSec = Double(DispatchTime.now().uptimeNanoseconds - tPrefill0) / 1e9
+
+        var generated = [Int32]()
+        generated.reserveCapacity(min(maxTokens, 4096))
+        let tDecode0 = DispatchTime.now().uptimeNanoseconds
+
+        let logitsPtr = targetScratch.logits.contents().bindMemory(to: Float16.self, capacity: blockSize * V)
+        var anchor = sampler.sample(logitsPtr: logitsPtr, vocabSize: V, params: sampling, recentTokens: generated)
+
+        func emit(_ tok: Int32) -> Bool {
+            if tokenizer.eosTokenIds.contains(tok) { return false }
+            generated.append(tok)
+            let piece = tokenizer.decodeStreaming(tok, skipSpecial: false)
+            if !piece.isEmpty { onToken(tok, piece) }
+            return generated.count < maxTokens
+        }
+
+        var totalDrafted = 0
+        var totalAccepted = 0
+        var pendingCtxCount = 0
+
+        if emit(anchor) {
+            while generated.count < maxTokens && targetCache.position + blockSize + 2 < targetCache.maxSeqLen {
+                let bs = min(blockSize, maxTokens - generated.count + 1)
+                if bs <= 1 {
+                    try target.forward(tokens: [anchor], cache: targetCache, scratch: targetScratch, allLogits: false)
+                    anchor = sampler.sample(logitsPtr: logitsPtr, vocabSize: V, params: sampling, recentTokens: generated)
+                    _ = emit(anchor)
+                    break
+                }
+
+                // 2. Parallel 5-layer DFlash-2 draft pass
+                let proposal = try draft.propose(
+                    anchorToken: anchor,
+                    blockSize: bs,
+                    pendingTapBuffer: pendingCtxCount > 0 ? draftScratch.tapBuffer : nil,
+                    pendingCtxCount: pendingCtxCount,
+                    targetEmbed: targetEmbed,
+                    targetLMHead: targetLMHead,
+                    cache: draftCache,
+                    scratch: draftScratch,
+                    temperature: sampling.temperature,
+                    sampler: sampler
+                )
+                totalDrafted += proposal.draftTokens.count
+
+                // 3. Single batched Qwen4 verify pass with per-step GDN/conv/PLE state capture -> ZERO REPLAY!
+                let startPos = targetCache.position
+                let prePLEHist = targetCache.pleTokenHistory
+                let verifyBatch = [anchor] + proposal.draftTokens
+                try target.forward(
+                    tokens: verifyBatch,
+                    cache: targetCache,
+                    scratch: targetScratch,
+                    allLogits: true,
+                    verifyCapture: verifyCapture,
+                    tapLayerIds: tapLayers,
+                    tapOut: draftScratch.tapBuffer
+                )
+
+                let (accepted, bonus) = DFlash2Verify.verify(
+                    proposal: proposal,
+                    targetLogitsPtr: logitsPtr,
+                    vocabSize: V,
+                    sampling: sampling,
+                    recentTokens: generated,
+                    sampler: sampler
+                )
+                totalAccepted += accepted
+
+                // Zero-replay GPU blit commit of exact accepted GDN/conv/PLE state (<0.1 ms!)
+                verifyCapture.commitAcceptedStep(
+                    stepIdx: accepted,
+                    startPos: startPos,
+                    initialPLEHistory: prePLEHist,
+                    verifyBatch: verifyBatch,
+                    into: targetCache,
+                    commandQueue: target.ctx.commandQueue
+                )
                 pendingCtxCount = accepted + 1
 
                 var stopped = false

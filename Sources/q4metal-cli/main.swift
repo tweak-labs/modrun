@@ -4,7 +4,7 @@ import Q4Metal
 
 @main
 struct Q4MetalCLI {
-    static let version = "0.2.0"
+    static let version = "0.2.1"
 
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
@@ -147,25 +147,47 @@ struct Q4MetalCLI {
 
         switch riverModel {
         case .qwen4(let model):
-            let gen = try Qwen4Generator(model: model, tokenizer: tokenizer, maxSeqLen: maxCtx)
+            let draftModel: DFlash2Model? = try draftDirPath.map {
+                try DFlash2Model.load(directory: URL(fileURLWithPath: $0), ctx: ctx, kernels: kernels)
+            }
+            let dflashGen: Qwen4DFlash2Generator? = try draftModel.map {
+                try Qwen4DFlash2Generator(target: model, draft: $0, tokenizer: tokenizer, maxSeqLen: maxCtx, blockSize: draftBlockSize ?? $0.config.blockSize)
+            }
+            let gen: Qwen4Generator? = (dflashGen == nil)
+                ? try Qwen4Generator(model: model, tokenizer: tokenizer, maxSeqLen: maxCtx)
+                : nil
             let loadSec = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
-            print(String(format: "Loaded %d-bit Qwen4-35B-A3B in %.2fs | Ctx: %d | MTP: %@ | reasoning_effort: %@\n",
-                         model.config.defaultQuant.bits, loadSec, maxCtx,
-                         (useMTP && model.mtpWeights != nil) ? "on" : "off", effort))
+            if let df = dflashGen {
+                print(String(format: "Loaded %d-bit Qwen4-35B-A3B + %@ DFlash-2 (block=%d) in %.2fs | Ctx: %d | reasoning_effort: %@\n",
+                             model.config.defaultQuant.bits, df.draft.config.precisionLabel, df.blockSize, loadSec, maxCtx, effort))
+            } else {
+                print(String(format: "Loaded %d-bit Qwen4-35B-A3B in %.2fs | Ctx: %d | MTP: %@ | reasoning_effort: %@\n",
+                             model.config.defaultQuant.bits, loadSec, maxCtx,
+                             (useMTP && model.mtpWeights != nil) ? "on" : "off", effort))
+            }
 
             func runTurn(messages: [ChatMessage]) throws {
                 let promptIds = tokenizer.encodeChatPrompt(messages: messages, reasoningEffort: effort)
-                let stats = try gen.generate(promptTokens: promptIds, maxTokens: maxTokens, sampling: sampling, useMTP: useMTP) { _, piece in
-                    print(piece, terminator: "")
-                    fflush(stdout)
+                let stats: GenerationStats
+                if let df = dflashGen {
+                    stats = try df.generate(promptTokens: promptIds, maxTokens: maxTokens, sampling: sampling) { _, piece in
+                        print(piece, terminator: "")
+                        fflush(stdout)
+                    }
+                } else {
+                    stats = try gen!.generate(promptTokens: promptIds, maxTokens: maxTokens, sampling: sampling, useMTP: useMTP) { _, piece in
+                        print(piece, terminator: "")
+                        fflush(stdout)
+                    }
                 }
                 print("\n")
                 var summary = String(format: "[prefill: %d tok @ %.1f tok/s | decode: %d tok @ %.1f tok/s",
                                      stats.promptTokens, stats.prefillTokPerSec,
                                      stats.generatedTokens, stats.decodeTokPerSec)
                 if stats.mtpDrafted > 0 {
-                    summary += String(format: " | MTP accept: %.1f%% (%d/%d)",
-                                      stats.mtpAcceptRate * 100.0, stats.mtpAccepted, stats.mtpDrafted)
+                    let label = (dflashGen != nil) ? "DFlash-2 accept" : "MTP accept"
+                    summary += String(format: " | %@: %.1f%% (%d/%d)",
+                                      label, stats.mtpAcceptRate * 100.0, stats.mtpAccepted, stats.mtpDrafted)
                 }
                 summary += "]"
                 print(summary)
@@ -186,17 +208,24 @@ struct Q4MetalCLI {
                     guard let line = readLine() else { break }
                     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmed == "exit" || trimmed == "quit" { break }
-                    if trimmed == "/clear" { history.removeAll(); gen.clearPrefixCache(); print("[cleared]"); continue }
+                    if trimmed == "/clear" { history.removeAll(); gen?.clearPrefixCache(); print("[cleared]"); continue }
                     if trimmed.isEmpty { continue }
 
                     history.append(ChatMessage(role: "user", content: trimmed))
                     var reply = ""
                     let promptIds = tokenizer.encodeChatPrompt(messages: history, reasoningEffort: effort)
-                    let stats = try gen.generate(promptTokens: promptIds, maxTokens: maxTokens, sampling: sampling, useMTP: useMTP) { tok, piece in
-                        print(piece, terminator: "")
-                        fflush(stdout)
-                        if tok != tokenizer.thinkStartId && tok != tokenizer.thinkEndId {
-                            reply += piece
+                    let stats: GenerationStats
+                    if let df = dflashGen {
+                        stats = try df.generate(promptTokens: promptIds, maxTokens: maxTokens, sampling: sampling) { tok, piece in
+                            print(piece, terminator: "")
+                            fflush(stdout)
+                            if tok != tokenizer.thinkStartId && tok != tokenizer.thinkEndId { reply += piece }
+                        }
+                    } else {
+                        stats = try gen!.generate(promptTokens: promptIds, maxTokens: maxTokens, sampling: sampling, useMTP: useMTP) { tok, piece in
+                            print(piece, terminator: "")
+                            fflush(stdout)
+                            if tok != tokenizer.thinkStartId && tok != tokenizer.thinkEndId { reply += piece }
                         }
                     }
                     history.append(ChatMessage(role: "assistant", content: reply))
