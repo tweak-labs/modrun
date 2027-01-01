@@ -451,8 +451,8 @@ public final class Qwen4Model: @unchecked Sendable {
                 for s in 0..<config.splitNgramParts {
                     // PLE n-gram tables (20 GB) are read on CPU via loadUnaligned -> keep 100% zero-copy lazy mmap!
                     let sh = try store.quantized("\(p).ple.ple_embedding.ngram_embedding.shards.\(s)", config: config, requireGPUAlignment: false)
-                    guard sh.numExperts == 1 && sh.outFeatures > 0 && sh.inFeatures == config.ngramHeadDim else {
-                        throw Q4MetalError.invalidModel("PLE shard \(s) dimension mismatch: inF=\(sh.inFeatures), expected \(config.ngramHeadDim)")
+                    guard sh.numExperts == 1 && sh.outFeatures > 0 && sh.inFeatures == config.ngramHeadDim && sh.groupSize == 64 && (sh.bits == 3 || sh.bits == 4 || sh.bits == 6 || sh.bits == 8) else {
+                        throw Q4MetalError.invalidModel("PLE shard \(s) mismatch: bits=\(sh.bits) gs=\(sh.groupSize) inF=\(sh.inFeatures), expected \(config.ngramHeadDim)")
                     }
                     shards.append(sh)
                 }
@@ -506,11 +506,23 @@ public final class Qwen4Model: @unchecked Sendable {
                 )
             }
 
+            let switchGate = try requireQuant("\(p).mlp.switch_mlp.gate_proj", out: config.moeIntermediateSize, in: D, experts: config.numExperts)
+            let switchUp = try requireQuant("\(p).mlp.switch_mlp.up_proj", out: config.moeIntermediateSize, in: D, experts: config.numExperts)
+            let switchDown = try requireQuant("\(p).mlp.switch_mlp.down_proj", out: D, in: config.moeIntermediateSize, experts: config.numExperts)
+            guard (switchGate.bits == 4 || switchGate.bits == 6 || switchGate.bits == 8),
+                  (switchUp.bits == 4 || switchUp.bits == 6 || switchUp.bits == 8),
+                  (switchDown.bits == 4 || switchDown.bits == 6 || switchDown.bits == 8) else {
+                throw Q4MetalError.invalidModel("Layer \(l) switch_mlp uses unsupported MoE bit-width (gate=\(switchGate.bits), up=\(switchUp.bits), down=\(switchDown.bits); requires 4, 6, or 8)")
+            }
+            guard switchGate.bits == switchUp.bits && switchGate.scales.dtype == switchUp.scales.dtype else {
+                throw Q4MetalError.invalidModel("Layer \(l) switch_mlp gate/up quant mismatch: gate=(\(switchGate.bits), \(switchGate.scales.dtype.rawValue)) vs up=(\(switchUp.bits), \(switchUp.scales.dtype.rawValue))")
+            }
+
             let moe = SparseMoEWeights(
                 routerGate: try requireQuant("\(p).mlp.gate", out: config.numExperts, in: D),
-                switchGateProj: try requireQuant("\(p).mlp.switch_mlp.gate_proj", out: config.moeIntermediateSize, in: D, experts: config.numExperts),
-                switchUpProj: try requireQuant("\(p).mlp.switch_mlp.up_proj", out: config.moeIntermediateSize, in: D, experts: config.numExperts),
-                switchDownProj: try requireQuant("\(p).mlp.switch_mlp.down_proj", out: D, in: config.moeIntermediateSize, experts: config.numExperts),
+                switchGateProj: switchGate,
+                switchUpProj: switchUp,
+                switchDownProj: switchDown,
                 sharedGateProj: try requireQuant("\(p).mlp.shared_expert.gate_proj", out: config.sharedExpertIntermediateSize, in: D),
                 sharedUpProj: try requireQuant("\(p).mlp.shared_expert.up_proj", out: config.sharedExpertIntermediateSize, in: D),
                 sharedDownProj: try requireQuant("\(p).mlp.shared_expert.down_proj", out: D, in: config.sharedExpertIntermediateSize),
@@ -1543,7 +1555,8 @@ public final class Qwen4Model: @unchecked Sendable {
         kernels.encodeMoERouterTopK(encoder: encoder, logits: scratch.routerLogits, topKIdx: scratch.routerTopKIdx, topKWeights: scratch.routerTopKW, M: M, config: config)
         encoder.memoryBarrier(scope: .buffers)
 
-        if ((M >= 64) || (M >= 4 && config.moeIntermediateSize <= 512)) && moe.switchGateProj.bits == 8 {
+        if ((M >= 64) || (M >= 4 && config.moeIntermediateSize <= 512)) &&
+           moe.switchGateProj.bits == 8 && moe.switchUpProj.bits == 8 && moe.switchDownProj.bits == 8 {
             // Verify (M=4..31, register-cached bucketed MoE) & Prefill (M>=64, NAX bucketed MoE): read each unique expert ONCE!
             kernels.encodeQuantizedLinear(encoder: encoder, x: scratch.sharedGateBuf, weight: moe.sharedDownProj, y: scratch.sharedOutBuf, M: M)
             kernels.encodeMoEBatchedPrefill(
@@ -1684,6 +1697,17 @@ public final class Qwen4Model: @unchecked Sendable {
                         if shard.bits == 4 {
                             let packed = wRaw.loadUnaligned(fromByteOffset: (rowClamped * packedD + (col >> 3)) * 4, as: UInt32.self)
                             q = Float((packed >> ((col & 7) * 4)) & 0xF)
+                        } else if shard.bits == 3 {
+                            let bitPos = col * 3
+                            let wIdx = bitPos >> 5
+                            let bitOff = bitPos & 31
+                            let w0 = wRaw.loadUnaligned(fromByteOffset: (rowClamped * packedD + wIdx) * 4, as: UInt32.self)
+                            var bitsVal = (w0 >> bitOff) & 0x7
+                            if bitOff > 29 {
+                                let w1 = wRaw.loadUnaligned(fromByteOffset: (rowClamped * packedD + wIdx + 1) * 4, as: UInt32.self)
+                                bitsVal |= (w1 << (32 - bitOff)) & 0x7
+                            }
+                            q = Float(bitsVal)
                         } else if shard.bits == 6 {
                             let bitPos = col * 6
                             let wIdx = bitPos >> 5
@@ -1695,9 +1719,11 @@ public final class Qwen4Model: @unchecked Sendable {
                                 bitsVal |= (w1 << (32 - bitOff)) & 0x3F
                             }
                             q = Float(bitsVal)
-                        } else {
+                        } else if shard.bits == 8 {
                             let packed = wRaw.loadUnaligned(fromByteOffset: (rowClamped * packedD + (col >> 2)) * 4, as: UInt32.self)
                             q = Float((packed >> ((col & 3) * 8)) & 0xFF)
+                        } else {
+                            preconditionFailure("Unsupported PLE shard bit-width: \(shard.bits)")
                         }
                         dst[dstOff + col] = Float16(q * s + b)
                     }

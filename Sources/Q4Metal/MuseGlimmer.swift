@@ -252,7 +252,7 @@ public struct MuseGlimmerConfig: Sendable {
             try check(theta.isFinite && theta >= 0, "invalid layer_rope_theta: \(theta)")
         }
         for spec in [defaultQuant] + Array(layerQuantOverrides.values) {
-            try check(spec.bits == 4 || spec.bits == 6 || spec.bits == 8, "unsupported quantization bits: \(spec.bits)")
+            try check(spec.bits == 3 || spec.bits == 4 || spec.bits == 6 || spec.bits == 8, "unsupported quantization bits: \(spec.bits)")
             try check(spec.groupSize == 64, "unsupported quantization group_size: \(spec.groupSize)")
         }
     }

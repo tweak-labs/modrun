@@ -4,10 +4,10 @@ Zero-dependency Swift 6 + Metal 4 inference engine for Apple Silicon (optimized 
 
 Built natively for two Apple Silicon model families:
 - **Swift-Qwen4-35B-A3B** MLX checkpoints (8-bit, 6-bit, and 4-bit) with All-GPU Chained Q8-MTP **and DFlash-2** (`--draft`) speculative decoding, Chunk-64 UT-Transform Gated DeltaNet, expert-bucketed MoE verify, and lazy `mmap` PLE shards
-- **Muse Glimmer 1.5 30B** (raw Meta BF16 safetensors and 8-bit / 6-bit / 4-bit MLX checkpoints) with **DFlash-2** block-diffusion speculative decoding (`--draft`), `TM=16` Metal 4 NAX verify kernels, sliding-window ring KV cache (`39` local + `13` global NoPE layers), and Muse Spark Open reasoning + `<atem:function_calls>` tool calling
+- **Muse Glimmer 1.5 30B** (raw Meta BF16 safetensors and 8-bit / 6-bit / 4-bit / 3-bit mixed-precision MLX + DWQ checkpoints) with **DFlash-2** block-diffusion speculative decoding (`--draft`), `TM=16` Metal 4 NAX verify kernels (`BF16`/`Q8`/`Q6`/`Q4`/`Q3`), sliding-window ring KV cache (`39` local + `13` global NoPE layers), and Muse Spark Open reasoning + `<atem:function_calls>` tool calling
 
 Core capabilities:
-- **Metal 4 Neural Accelerators (NAX):** BF16/FP16/Q8/Q6/Q4 `matmul2d` prefill (`TM=64`) and dedicated `TM=16` verify GEMM kernels (verifying 8–16 DFlash-2 draft tokens in one weight read)
+- **Metal 4 Neural Accelerators (NAX):** BF16/FP16/Q8/Q6/Q4/Q3 `matmul2d` prefill (`TM=64`) and dedicated `TM=16` verify GEMM kernels (verifying 8–16 DFlash-2 draft tokens in one weight read)
 - **Zero-copy `mmap` safetensors loading:** 31.7 GB 8-bit Muse Glimmer loads in `0.090 s` (16-byte aligned); 61.6 GB 8-bit Swift-Qwen4 loads in `2.50 s`
 - **Continuous Batching + Prefix Prompt Caching:** Multi-client OpenAI-compatible HTTP/1.1 + SSE server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions` with `reasoning_content` separation and `tools` / `tool_calls`)
 - **Zero external dependencies:** Pure Swift 6 + MSL 4.0 + built-in byte-level BPE tokenizer (`tiktoken.model` and Hugging Face `tokenizer.json` with BPE merges)
@@ -25,18 +25,18 @@ Core capabilities:
 From Hugging Face ([`modrun/river`](https://huggingface.co/modrun/river)):
 
 ```bash
-hf download modrun/river --local-dir ./river-v0.2.1
-cd river-v0.2.1
+hf download modrun/river --local-dir ./river-v0.2.2
+cd river-v0.2.2
 # Verify checksum (optional)
-shasum -a 256 -c river-v0.2.1-macos-arm64.tar.gz.sha256
-tar -xzf river-v0.2.1-macos-arm64.tar.gz
+shasum -a 256 -c river-v0.2.2-macos-arm64.tar.gz.sha256
+tar -xzf river-v0.2.2-macos-arm64.tar.gz
 # Remove macOS Gatekeeper quarantine flag on unsigned binaries
 xattr -d com.apple.quarantine river
 # Install to PATH (optional)
 mv river /usr/local/bin/river
 ```
 
-Or download `river-v0.2.1-macos-arm64.tar.gz` (and its `.sha256` checksum) from the [Releases](https://github.com/tweak-labs/river/releases) page and run the same checksum, extract, and quarantine steps.
+Or download `river-v0.2.2-macos-arm64.tar.gz` (and its `.sha256` checksum) from the [Releases](https://github.com/tweak-labs/river/releases) page and run the same checksum, extract, and quarantine steps.
 
 > **Note:** macOS Gatekeeper flags browser-downloaded unsigned binaries until you run `xattr -d com.apple.quarantine river` (or build locally from source below).
 
@@ -57,7 +57,7 @@ cp .build/release/river /usr/local/bin/river
 ### 1. Run self-tests & benchmarks
 
 ```bash
-river test    # 36 CPU-vs-GPU numerical, DFlash-2, tool-calling, concurrency, & security self-tests
+river test    # 37 CPU-vs-GPU numerical (Q3/Q4/Q6/Q8/BF16), DFlash-2, tool-calling, concurrency, & security self-tests
 river bench   # Microbenchmarks + full 40-layer Qwen4-35B-A3B benchmark
 ```
 
@@ -244,6 +244,9 @@ All Muse Glimmer 1.5 numbers below were measured locally on Apple M5 Max (128 GB
 - **Zero-copy `mmap` load:** **`0.090 s`** for 31.7 GB 8-bit MLX (`1.23–1.27 s` with DFlash-2 drafter); `3.91 s` for 59 GB raw BF16.
 - **Warm Metal 4 NAX prefill (8-bit MLX):** **`606.2 tok/s`** at ~1K (`1,105` tok) · **`437.3 tok/s`** at ~4K (`3,985` tok); raw BF16 warm prefill **`558.9 tok/s`** at `1,405` tok.
 - **4-bit MLX + 4-bit DFlash-2 (`block=16`, `--effort off`, greedy):** **`131.6 tok/s`** JSON (`81.7%` accept) · **`43.5 tok/s`** at `4K` context (`2.02×` vs `21.5 tok/s` plain) · **`37.9 tok/s`** at `16K` context (`1.97×` vs `19.2 tok/s` plain).
+- **Teacher-distilled DWQ & RCO `3/4/6/8-bit` mixed-precision MLX (`v0.2.2`, distilled against Meta BF16 teacher):**
+  - [`modrun/Muse-Glimmer-1.5-30B-MLX-4bit-DWQ`](https://huggingface.co/modrun/Muse-Glimmer-1.5-30B-MLX-4bit-DWQ) (`15.67 GB`, text-only): cuts validation KL vs BF16 by **45%** (`0.100 → 0.055`), lowers unseen Swift code PPL (`1.8716 → 1.8673`), runs **`28.9 tok/s`** plain and **`115.2 tok/s`** JSON / **`60.4 tok/s`** Math with 4-bit DFlash-2.
+  - [`modrun/Muse-Glimmer-1.5-30B-MLX-3bit-RCO-DWQ`](https://huggingface.co/modrun/Muse-Glimmer-1.5-30B-MLX-3bit-RCO-DWQ) (`14.45 GB`, `3/4/6/8-bit` using ISTA-DASLab's RCO layer sensitivity map): cuts validation KL vs BF16 by **70.6%** (`0.286 → 0.084`, beating uniform 4-bit RTN's `0.100` KL while `2.45 GB` smaller!), cuts unseen Swift code KL by **24.4%**, and runs **`32.2 tok/s`** plain (**+11.4%** faster than 4-bit) and **`113.7 tok/s`** JSON with 4-bit DFlash-2.
 
 ### Swift-Qwen4-35B-A3B + DFlash-2 & Long-Context Scaling (8-Bit MLX, 31 Dec 2026)
 

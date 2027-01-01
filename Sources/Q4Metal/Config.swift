@@ -392,7 +392,7 @@ public struct Qwen4Config: Sendable {
         try check(ropeParams.ropeTheta > 0 && ropeParams.ropeTheta.isFinite && mtpRopeTheta > 0 && mtpRopeTheta.isFinite, "invalid rope_theta")
         try check(rmsNormEps > 0 && rmsNormEps.isFinite, "invalid rms_norm_eps")
         for spec in [defaultQuant] + Array(layerQuantOverrides.values) {
-            try check(spec.bits == 4 || spec.bits == 6 || spec.bits == 8, "unsupported quantization bits: \(spec.bits)")
+            try check(spec.bits == 3 || spec.bits == 4 || spec.bits == 6 || spec.bits == 8, "unsupported quantization bits: \(spec.bits)")
             try check(spec.groupSize == 64, "unsupported quantization group_size: \(spec.groupSize)")
         }
     }

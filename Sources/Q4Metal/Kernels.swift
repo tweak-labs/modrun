@@ -198,10 +198,12 @@ public final class Q4Kernels: @unchecked Sendable {
     public let q4GemvM1_4Row: ScaleSpecializedPipeline
     public let q4GemmM4: ScaleSpecializedPipeline
     public let q6GemmM4: ScaleSpecializedPipeline
+    public let q3GemmM4: ScaleSpecializedPipeline
     public let q8NAXPrefill: ScaleSpecializedPipeline?
     public let q8NAXInt8Prefill: ScaleSpecializedPipeline?
     public let q4NAXPrefill: ScaleSpecializedPipeline?
     public let q6NAXPrefill: ScaleSpecializedPipeline?
+    public let q3NAXPrefill: ScaleSpecializedPipeline?
     public let f16NAXMatmul: MTLComputePipelineState?
     public let i8NAXMatmul: MTLComputePipelineState?
     public let quantizeF16ToI8: MTLComputePipelineState?
@@ -247,6 +249,7 @@ public final class Q4Kernels: @unchecked Sendable {
     public let embedLookupQ8: ScaleSpecializedPipeline
     public let embedLookupQ4: ScaleSpecializedPipeline
     public let embedLookupQ6: ScaleSpecializedPipeline
+    public let embedLookupQ3: ScaleSpecializedPipeline
     public let pleSignedSqrtGate: MTLComputePipelineState
     public let add3Inplace: MTLComputePipelineState
 
@@ -278,7 +281,9 @@ public final class Q4Kernels: @unchecked Sendable {
     // Dedicated TM=16 Metal 4 NAX Verify kernels (M=5..31)
     public let bf16NAXM16: MTLComputePipelineState?
     public let q8NAXM16: ScaleSpecializedPipeline?
+    public let q6NAXM16: ScaleSpecializedPipeline?
     public let q4NAXM16: ScaleSpecializedPipeline?
+    public let q3NAXM16: ScaleSpecializedPipeline?
 
     // DFlash-2 speculative drafter kernels
     public let dflashCopyTap: MTLComputePipelineState
@@ -300,11 +305,13 @@ public final class Q4Kernels: @unchecked Sendable {
         self.q4GemvM1_4Row = try ScaleSpecializedPipeline(ctx: ctx, name: "q4_gemv_m1_4row")
         self.q4GemmM4 = try ScaleSpecializedPipeline(ctx: ctx, name: "q4_gemm_m4")
         self.q6GemmM4 = try ScaleSpecializedPipeline(ctx: ctx, name: "q6_gemm_m4")
+        self.q3GemmM4 = try ScaleSpecializedPipeline(ctx: ctx, name: "q3_gemm_m4")
         if ctx.capabilities.supportsMetal4 {
             self.q8NAXPrefill = try ScaleSpecializedPipeline(ctx: ctx, name: "q8_linear_nax_prefill")
             self.q8NAXInt8Prefill = try ScaleSpecializedPipeline(ctx: ctx, name: "q8_linear_nax_int8_prefill")
             self.q4NAXPrefill = try ScaleSpecializedPipeline(ctx: ctx, name: "q4_linear_nax_prefill")
             self.q6NAXPrefill = try ScaleSpecializedPipeline(ctx: ctx, name: "q6_linear_nax_prefill")
+            self.q3NAXPrefill = try ScaleSpecializedPipeline(ctx: ctx, name: "q3_linear_nax_prefill")
             self.f16NAXMatmul = try ctx.pipeline(named: "f16_matmul_nax")
             self.i8NAXMatmul = try ctx.pipeline(named: "i8_matmul_nax")
             self.quantizeF16ToI8 = try ctx.pipeline(named: "quantize_f16_to_i8_g64")
@@ -313,6 +320,7 @@ public final class Q4Kernels: @unchecked Sendable {
             self.q8NAXInt8Prefill = nil
             self.q4NAXPrefill = nil
             self.q6NAXPrefill = nil
+            self.q3NAXPrefill = nil
             self.f16NAXMatmul = nil
             self.i8NAXMatmul = nil
             self.quantizeF16ToI8 = nil
@@ -370,6 +378,7 @@ public final class Q4Kernels: @unchecked Sendable {
         self.embedLookupQ8 = try ScaleSpecializedPipeline(ctx: ctx, name: "embed_lookup_q8")
         self.embedLookupQ4 = try ScaleSpecializedPipeline(ctx: ctx, name: "embed_lookup_q4")
         self.embedLookupQ6 = try ScaleSpecializedPipeline(ctx: ctx, name: "embed_lookup_q6")
+        self.embedLookupQ3 = try ScaleSpecializedPipeline(ctx: ctx, name: "embed_lookup_q3")
         self.pleSignedSqrtGate = try ctx.pipeline(named: "ple_signed_sqrt_gate")
         self.add3Inplace = try ctx.pipeline(named: "add3_inplace")
 
@@ -397,12 +406,16 @@ public final class Q4Kernels: @unchecked Sendable {
             self.bf16NAXPrefill = try ctx.pipeline(named: "bf16_linear_nax_prefill")
             self.bf16NAXM16 = try ctx.pipeline(named: "bf16_linear_nax_m16")
             self.q8NAXM16 = try ScaleSpecializedPipeline(ctx: ctx, name: "q8_linear_nax_m16")
+            self.q6NAXM16 = try ScaleSpecializedPipeline(ctx: ctx, name: "q6_linear_nax_m16")
             self.q4NAXM16 = try ScaleSpecializedPipeline(ctx: ctx, name: "q4_linear_nax_m16")
+            self.q3NAXM16 = try ScaleSpecializedPipeline(ctx: ctx, name: "q3_linear_nax_m16")
         } else {
             self.bf16NAXPrefill = nil
             self.bf16NAXM16 = nil
             self.q8NAXM16 = nil
+            self.q6NAXM16 = nil
             self.q4NAXM16 = nil
+            self.q3NAXM16 = nil
         }
 
         self.dflashCopyTap = try ctx.pipeline(named: "dflash_copy_tap")
@@ -507,7 +520,8 @@ public final class Q4Kernels: @unchecked Sendable {
         scaleOut: Float = 1.0,
         applySiLU: Bool = false
     ) {
-        guard let qPipe = quantizeF16ToI8, let i8Pipe = q8NAXInt8Prefill?.select(dtype: weight.scales.dtype) else {
+        guard weight.bits == 8, weight.groupSize == 64, M > 0, weight.outFeatures > 0, weight.inFeatures > 0, weight.inFeatures % 64 == 0,
+              let qPipe = quantizeF16ToI8, let i8Pipe = q8NAXInt8Prefill?.select(dtype: weight.scales.dtype) else {
             encodeQuantizedLinear(encoder: encoder, x: x, weight: weight, y: y, M: M, scaleOut: scaleOut, applySiLU: applySiLU)
             return
         }
@@ -552,6 +566,8 @@ public final class Q4Kernels: @unchecked Sendable {
     ) {
         let N = weight.outFeatures
         let K = weight.inFeatures
+        precondition(M > 0 && N > 0 && K > 0 && K % 64 == 0 && weight.groupSize == 64, "Invalid quantized linear dims M=\(M) N=\(N) K=\(K) gs=\(weight.groupSize)")
+        precondition(weight.bits == 3 || weight.bits == 4 || weight.bits == 6 || weight.bits == 8, "Unsupported quantized linear bits=\(weight.bits)")
         let flags: UInt32 = applySiLU ? 1 : 0
         let sDtype = weight.scales.dtype
 
@@ -561,6 +577,7 @@ public final class Q4Kernels: @unchecked Sendable {
             case 8: q8NAXPrefill
             case 6: q6NAXPrefill
             case 4: q4NAXPrefill
+            case 3: q3NAXPrefill
             default: nil
             }
             if let nax = naxPair?.select(dtype: sDtype) {
@@ -584,7 +601,9 @@ public final class Q4Kernels: @unchecked Sendable {
         if M >= 6 && M < 32 && N >= 4096 {
             let nax16Pair: ScaleSpecializedPipeline? = switch weight.bits {
             case 8: q8NAXM16
+            case 6: q6NAXM16
             case 4: q4NAXM16
+            case 3: q3NAXM16
             default: nil
             }
             if let nax16 = nax16Pair?.select(dtype: sDtype) {
@@ -637,9 +656,11 @@ public final class Q4Kernels: @unchecked Sendable {
                 encoder.dispatchThreadgroups(MTLSize(width: (N + 15) / 16, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 128, height: 1, depth: 1))
             } else {
                 let pipe: MTLComputePipelineState = switch weight.bits {
+                case 3: q3GemmM4.select(dtype: sDtype)
                 case 4: q4GemvM1.select(dtype: sDtype)
                 case 6: q6GemmM4.select(dtype: sDtype)
-                default: q8GemvM1.select(dtype: sDtype)
+                case 8: q8GemvM1.select(dtype: sDtype)
+                default: preconditionFailure("Unsupported quantized M=1 bit-width: \(weight.bits)")
                 }
                 encoder.setComputePipelineState(pipe)
                 encoder.setBuffer(x, offset: xOffset, index: 0)
@@ -656,9 +677,11 @@ public final class Q4Kernels: @unchecked Sendable {
         // Path 3: Compile-time unrolled M=2..5 GEMM (handles K=4 MTP verify in 1 pass; keeps yOffset 4-byte aligned for odd N like N=1!)
         let maxChunk = (weight.bits == 8 && (M <= 5 || (N & 1) == 0)) ? 5 : 4
         let smallPipe: MTLComputePipelineState = switch weight.bits {
+        case 3: q3GemmM4.select(dtype: sDtype)
         case 4: q4GemmM4.select(dtype: sDtype)
         case 6: q6GemmM4.select(dtype: sDtype)
-        default: q8GemmM4.select(dtype: sDtype)
+        case 8: q8GemmM4.select(dtype: sDtype)
+        default: preconditionFailure("Unsupported quantized GEMM bit-width: \(weight.bits)")
         }
         encoder.setComputePipelineState(smallPipe)
         encoder.setBuffer(weight.weight.buffer, offset: weight.weight.offset, index: 1)
@@ -754,11 +777,14 @@ public final class Q4Kernels: @unchecked Sendable {
         M: Int,
         hiddenSize: Int
     ) {
+        precondition(M > 0 && hiddenSize > 0 && hiddenSize % 64 == 0 && embed.groupSize == 64, "Invalid quantized embed dims M=\(M) D=\(hiddenSize) gs=\(embed.groupSize)")
         var embDims = SIMD3<UInt32>(UInt32(M), UInt32(hiddenSize), embed.scales.dtype == .bf16 ? 1 : 0)
         let pipe: MTLComputePipelineState = switch embed.bits {
+        case 3: embedLookupQ3.select(dtype: embed.scales.dtype)
         case 4: embedLookupQ4.select(dtype: embed.scales.dtype)
         case 6: embedLookupQ6.select(dtype: embed.scales.dtype)
-        default: embedLookupQ8.select(dtype: embed.scales.dtype)
+        case 8: embedLookupQ8.select(dtype: embed.scales.dtype)
+        default: preconditionFailure("Unsupported quantized embed bit-width: \(embed.bits)")
         }
         encoder.setComputePipelineState(pipe)
         encoder.setBuffer(tokenIds, offset: tokenIdsOffset, index: 0)
@@ -808,6 +834,7 @@ public final class Q4Kernels: @unchecked Sendable {
         hiddenSize: Int,
         hcCount: Int
     ) {
+        precondition(upWeight.bits == 8 && upWeight.groupSize == 64 && hiddenSize > 0 && upWeight.inFeatures > 0 && upWeight.inFeatures % 64 == 0, "encodeQ8HCUpMixM1 requires Q8 gs=64 K%64==0")
         var dims = SIMD3<UInt32>(UInt32(hiddenSize), UInt32(upWeight.inFeatures), UInt32(hcCount))
         encoder.setComputePipelineState(q8HCUpMixM1.select(dtype: upWeight.scales.dtype))
         encoder.setBuffer(xLowRank, offset: 0, index: 0)
@@ -1075,6 +1102,8 @@ public final class Q4Kernels: @unchecked Sendable {
         M: Int,
         config: Qwen4Config
     ) {
+        precondition(M > 0 && config.hiddenSize % 64 == 0 && gateW.groupSize == 64 && upW.groupSize == 64, "Invalid MoE switch gate/up dims")
+        precondition(gateW.bits == upW.bits && gateW.scales.dtype == upW.scales.dtype, "Mismatched MoE switch gate/up quant specs")
         var params = MoEParams(
             M: UInt32(M), hiddenSize: UInt32(config.hiddenSize), intermediateSize: UInt32(config.moeIntermediateSize),
             topK: UInt32(config.numExpertsPerTok), numExperts: UInt32(config.numExperts),
@@ -1083,7 +1112,8 @@ public final class Q4Kernels: @unchecked Sendable {
         let pipe: MTLComputePipelineState = switch gateW.bits {
         case 4: moeSwitchGateUpQ4.select(dtype: gateW.scales.dtype)
         case 6: moeSwitchGateUpQ6.select(dtype: gateW.scales.dtype)
-        default: moeSwitchGateUpQ8.select(dtype: gateW.scales.dtype)
+        case 8: moeSwitchGateUpQ8.select(dtype: gateW.scales.dtype)
+        default: preconditionFailure("Unsupported MoE switch gate/up bit-width: \(gateW.bits)")
         }
         encoder.setComputePipelineState(pipe)
         encoder.setBuffer(x, offset: 0, index: 0)
@@ -1114,6 +1144,7 @@ public final class Q4Kernels: @unchecked Sendable {
         M: Int,
         config: Qwen4Config
     ) {
+        precondition(M > 0 && config.moeIntermediateSize % 64 == 0 && downW.groupSize == 64, "Invalid MoE switch down dims")
         var params = MoEParams(
             M: UInt32(M), hiddenSize: UInt32(config.hiddenSize), intermediateSize: UInt32(config.moeIntermediateSize),
             topK: UInt32(config.numExpertsPerTok), numExperts: UInt32(config.numExperts),
@@ -1122,7 +1153,8 @@ public final class Q4Kernels: @unchecked Sendable {
         let pipe: MTLComputePipelineState = switch downW.bits {
         case 4: moeSwitchDownCombineQ4.select(dtype: downW.scales.dtype)
         case 6: moeSwitchDownCombineQ6.select(dtype: downW.scales.dtype)
-        default: moeSwitchDownCombineQ8.select(dtype: downW.scales.dtype)
+        case 8: moeSwitchDownCombineQ8.select(dtype: downW.scales.dtype)
+        default: preconditionFailure("Unsupported MoE switch down bit-width: \(downW.bits)")
         }
         encoder.setComputePipelineState(pipe)
         encoder.setBuffer(mid, offset: 0, index: 0)
@@ -1159,6 +1191,8 @@ public final class Q4Kernels: @unchecked Sendable {
         M: Int,
         config: Qwen4Config
     ) {
+        precondition(M > 0 && config.hiddenSize % 64 == 0 && config.moeIntermediateSize % 64 == 0 && gateW.bits == 8 && upW.bits == 8 && downW.bits == 8 && gateW.groupSize == 64 && upW.groupSize == 64 && downW.groupSize == 64, "encodeMoEBatchedPrefill requires Q8 gs=64 on gate, up, and down")
+        precondition(gateW.scales.dtype == upW.scales.dtype, "encodeMoEBatchedPrefill requires matching gate/up scale dtypes")
         var params = MoEParams(
             M: UInt32(M), hiddenSize: UInt32(config.hiddenSize), intermediateSize: UInt32(config.moeIntermediateSize),
             topK: UInt32(config.numExpertsPerTok), numExperts: UInt32(config.numExperts),

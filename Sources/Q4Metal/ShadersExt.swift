@@ -48,6 +48,104 @@ public enum MetalShadersExt {
         return (dot(float4(f0), float4(x0)) + dot(float4(f1), float4(x1))) + (dot(float4(f2), float4(x2)) + dot(float4(f3), float4(x3)));
     }
 
+    // MLX 3-bit packs 32 3-bit unsigned ints across 3 uint32 words (96 bits = 12 bytes, 6 words per group of 64)
+    inline void unpack_q3_32(uint w0, uint w1, uint w2, thread half4 f[8]) {
+        f[0] = half4(w0 & 7u, (w0 >> 3) & 7u, (w0 >> 6) & 7u, (w0 >> 9) & 7u);
+        f[1] = half4((w0 >> 12) & 7u, (w0 >> 15) & 7u, (w0 >> 18) & 7u, (w0 >> 21) & 7u);
+        f[2] = half4((w0 >> 24) & 7u, (w0 >> 27) & 7u, ((w0 >> 30) & 3u) | ((w1 & 1u) << 2), (w1 >> 1) & 7u);
+        f[3] = half4((w1 >> 4) & 7u, (w1 >> 7) & 7u, (w1 >> 10) & 7u, (w1 >> 13) & 7u);
+        f[4] = half4((w1 >> 16) & 7u, (w1 >> 19) & 7u, (w1 >> 22) & 7u, (w1 >> 25) & 7u);
+        f[5] = half4((w1 >> 28) & 7u, ((w1 >> 31) & 1u) | ((w2 & 3u) << 1), (w2 >> 2) & 7u, (w2 >> 5) & 7u);
+        f[6] = half4((w2 >> 8) & 7u, (w2 >> 11) & 7u, (w2 >> 14) & 7u, (w2 >> 17) & 7u);
+        f[7] = half4((w2 >> 20) & 7u, (w2 >> 23) & 7u, (w2 >> 26) & 7u, (w2 >> 29) & 7u);
+    }
+
+    // --- 3-bit Decode M=1..4 GEMV/GEMM (2 lanes per group of 64 -> 16 groups/iter!) ---
+    kernel void q3_gemm_m4(
+        device const half* X [[buffer(0)]],
+        device const uint* W [[buffer(1)]],
+        device const ushort* Scales [[buffer(2)]],
+        device const ushort* Biases [[buffer(3)]],
+        device half* Y [[buffer(4)]],
+        constant QLinearParams& p [[buffer(5)]],
+        uint tgid [[threadgroup_position_in_grid]],
+        uint simd_id [[simdgroup_index_in_threadgroup]],
+        uint lane [[thread_index_in_simdgroup]]
+    ) {
+        const uint M = p.M, N = p.N, K = p.K;
+        const uint packedK = (K * 3) >> 5;
+        const uint numGroups = K >> 6;
+        const uint bf = (p.flags >> 1) & 1u;
+        const uint row0 = tgid * 8 + simd_id * 2;
+        if (row0 >= N) return;
+        const uint row1 = min(row0 + 1, N - 1);
+
+        const uint group_in_iter = lane >> 1;
+        const uint sub = lane & 1; // 0 = first 32 weights, 1 = second 32 weights
+        device const uint* W0 = W + size_t(row0) * packedK;
+        device const uint* W1 = W + size_t(row1) * packedK;
+        device const ushort* S0 = Scales + size_t(row0) * numGroups;
+        device const ushort* B0 = Biases + size_t(row0) * numGroups;
+        device const ushort* S1 = Scales + size_t(row1) * numGroups;
+        device const ushort* B1 = Biases + size_t(row1) * numGroups;
+
+        const uint m1 = min(1u, M - 1), m2 = min(2u, M - 1), m3 = min(3u, M - 1);
+        float a00 = 0, a01 = 0, a02 = 0, a03 = 0;
+        float a10 = 0, a11 = 0, a12 = 0, a13 = 0;
+
+        for (uint g = group_in_iter; g < numGroups; g += 16) {
+            const uint k_base = g * 64 + sub * 32;
+            const uint w_off = g * 6 + sub * 3;
+            half4 f0[8], f1[8];
+            unpack_q3_32(W0[w_off], W0[w_off + 1], W0[w_off + 2], f0);
+            unpack_q3_32(W1[w_off], W1[w_off + 1], W1[w_off + 2], f1);
+            float s0 = load_sb(S0, g, bf), b0 = load_sb(B0, g, bf);
+            float s1 = load_sb(S1, g, bf), b1 = load_sb(B1, g, bf);
+
+            #define Q3_M4_STEP(M_IDX, ACC0, ACC1) { \\
+                device const half4* xm = (device const half4*)(X + size_t(M_IDX) * K + k_base); \\
+                float d0 = 0.0f, d1 = 0.0f; \\
+                half4 xs = half4(0); \\
+                for (uint i = 0; i < 8; i++) { \\
+                    half4 xv = xm[i]; \\
+                    xs += xv; \\
+                    d0 += dot(float4(f0[i]), float4(xv)); \\
+                    d1 += dot(float4(f1[i]), float4(xv)); \\
+                } \\
+                float xsum = float(xs.x) + float(xs.y) + float(xs.z) + float(xs.w); \\
+                ACC0 = fma(s0, d0, fma(b0, xsum, ACC0)); \\
+                ACC1 = fma(s1, d1, fma(b1, xsum, ACC1)); \\
+            }
+            Q3_M4_STEP(0u, a00, a10)
+            if (M > 1) { Q3_M4_STEP(m1, a01, a11) }
+            if (M > 2) { Q3_M4_STEP(m2, a02, a12) }
+            if (M > 3) { Q3_M4_STEP(m3, a03, a13) }
+            #undef Q3_M4_STEP
+        }
+
+        float r00 = apply_epilogue(simd_sum(a00), p.scale_out, p.flags);
+        float r01 = apply_epilogue(simd_sum(a01), p.scale_out, p.flags);
+        float r02 = apply_epilogue(simd_sum(a02), p.scale_out, p.flags);
+        float r03 = apply_epilogue(simd_sum(a03), p.scale_out, p.flags);
+        float r10 = apply_epilogue(simd_sum(a10), p.scale_out, p.flags);
+        float r11 = apply_epilogue(simd_sum(a11), p.scale_out, p.flags);
+        float r12 = apply_epilogue(simd_sum(a12), p.scale_out, p.flags);
+        float r13 = apply_epilogue(simd_sum(a13), p.scale_out, p.flags);
+
+        if (lane == 0) {
+            Y[row0] = half(r00);
+            if (M > 1) Y[size_t(1) * N + row0] = half(r01);
+            if (M > 2) Y[size_t(2) * N + row0] = half(r02);
+            if (M > 3) Y[size_t(3) * N + row0] = half(r03);
+            if (row0 + 1 < N) {
+                Y[row0 + 1] = half(r10);
+                if (M > 1) Y[size_t(1) * N + row0 + 1] = half(r11);
+                if (M > 2) Y[size_t(2) * N + row0 + 1] = half(r12);
+                if (M > 3) Y[size_t(3) * N + row0 + 1] = half(r13);
+            }
+        }
+    }
+
     // --- 4-bit Batched Decode M=2..4 GEMM ---
     kernel void q4_gemm_m4(
         device const half* X [[buffer(0)]],
@@ -367,9 +465,114 @@ public enum MetalShadersExt {
             if (out_m < M) for (int c = c_start; c < c_start + 64; c++) if (col_base + c < N) Y[size_t(out_m) * N + col_base + c] = tileW[local_m * TN + c];
         }
     }
+
+    // --- Metal 4 NAX Prefill GEMM for 3-bit affine weights (64x128x64 tile!) ---
+    kernel void q3_linear_nax_prefill(
+        device half* X [[buffer(0)]],
+        device const uint* W [[buffer(1)]],
+        device const ushort* Scales [[buffer(2)]],
+        device const ushort* Biases [[buffer(3)]],
+        device half* Y [[buffer(4)]],
+        constant QLinearParams& p [[buffer(5)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]
+    ) {
+        constexpr int TM = 64, TN = 128, TK = 64;
+        const int M = int(p.M), N = int(p.N), K = int(p.K);
+        const uint bf = (p.flags >> 1) & 1u;
+        const int row_base = int(tgid.y) * TM, col_base = int(tgid.x) * TN;
+        if (row_base >= M || col_base >= N) return;
+
+        threadgroup half tileW[TN * TK];
+        auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X, dextents<int32_t, 2>(K, M));
+        auto tTileW = tensor<threadgroup half, extents<int32_t, TK, TN>, tensor_inline>(tileW, extents<int32_t, TK, TN>());
+
+        constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroups<4>> op;
+        auto mX0 = tX.slice<TK, TM>(0, row_base);
+        auto cT = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), half>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = half(0);
+
+        const uint packedK = (uint(K) * 3) >> 5;
+        const uint numGroups = uint(K) >> 6;
+        const int global_n = col_base + int(tid);
+        const bool valid_n = global_n < N;
+        threadgroup half4* dstW = (threadgroup half4*)(tileW + tid * TK);
+
+        for (uint g = 0; g < numGroups; g++) {
+            if (valid_n) {
+                half s = half(load_sb(Scales, size_t(global_n) * numGroups + g, bf));
+                half b = half(load_sb(Biases, size_t(global_n) * numGroups + g, bf));
+                device const uint* srcW = W + size_t(global_n) * packedK + g * 6;
+                half4 f[8];
+                unpack_q3_32(srcW[0], srcW[1], srcW[2], f);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 8; i++) dstW[i] = fma(f[i], s, b);
+                unpack_q3_32(srcW[3], srcW[4], srcW[5], f);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 8; i++) dstW[8 + i] = fma(f[i], s, b);
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 16; i++) dstW[i] = half4(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto mX = tX.slice<TK, TM>(int(g) * TK, row_base);
+            op.run(mX, tTileW, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (p.scale_out != 1.0f || (p.flags & 1u)) {
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    float v = float(cT[i]) * p.scale_out;
+                    if (p.flags & 1u) v = v / (1.0f + exp(-v));
+                    cT[i] = half(v);
+                }
+            }
+        }
+        if (row_base + TM <= M && col_base + TN <= N) {
+            auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Y, dextents<int32_t, 2>(N, M));
+            auto mY = tY.slice<TN, TM>(col_base, row_base);
+            cT.store(mY);
+        } else {
+            auto tOut = tensor<threadgroup half, extents<int32_t, TN, TM>, tensor_inline>(tileW, extents<int32_t, TN, TM>());
+            cT.store(tOut);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int local_m = int(tid >> 1), c_start = int(tid & 1) * 64, out_m = row_base + local_m;
+            if (out_m < M) for (int c = c_start; c < c_start + 64; c++) if (col_base + c < N) Y[size_t(out_m) * N + col_base + c] = tileW[local_m * TN + c];
+        }
+    }
     #endif
 
-    // --- 4-bit & 6-bit Embedding Lookup ---
+    // --- 3-bit, 4-bit & 6-bit Embedding Lookup ---
+    kernel void embed_lookup_q3(
+        device const int* TokenIds [[buffer(0)]],
+        device const uint* W [[buffer(1)]],
+        device const ushort* Scales [[buffer(2)]],
+        device const ushort* Biases [[buffer(3)]],
+        device half* Out [[buffer(4)]],
+        constant uint3& dims [[buffer(5)]],
+        uint gid [[thread_position_in_grid]]
+    ) {
+        const uint M = dims.x, D = dims.y, bf = dims.z;
+        if (gid >= M * D) return;
+        const uint m = gid / D, d = gid % D;
+        const uint tok = uint(TokenIds[m]);
+        const uint packedD = (D * 3) >> 5;
+        const uint bit_pos = d * 3;
+        const uint w_idx = bit_pos >> 5;
+        const uint bit_off = bit_pos & 31;
+        uint w0 = W[size_t(tok) * packedD + w_idx];
+        uint q_bits = (w0 >> bit_off) & 0x7u;
+        if (bit_off > 29) {
+            uint w1 = W[size_t(tok) * packedD + w_idx + 1];
+            q_bits |= (w1 << (32 - bit_off)) & 0x7u;
+        }
+        size_t sidx = size_t(tok) * (D >> 6) + (d >> 6);
+        Out[gid] = half(fma(float(q_bits), load_sb(Scales, sidx, bf), load_sb(Biases, sidx, bf)));
+    }
     kernel void embed_lookup_q4(
         device const int* TokenIds [[buffer(0)]],
         device const uint* W [[buffer(1)]],
@@ -2834,6 +3037,162 @@ public enum MetalShadersExt {
                     dstW[q * 4 + 1] = fma(half4((u.x >> 16) & 0xFu, (u.x >> 20) & 0xFu, (u.x >> 24) & 0xFu, (u.x >> 28) & 0xFu), s, b);
                     dstW[q * 4 + 2] = fma(half4(u.y & 0xFu, (u.y >> 4) & 0xFu, (u.y >> 8) & 0xFu, (u.y >> 12) & 0xFu), s, b);
                     dstW[q * 4 + 3] = fma(half4((u.y >> 16) & 0xFu, (u.y >> 20) & 0xFu, (u.y >> 24) & 0xFu, (u.y >> 28) & 0xFu), s, b);
+                }
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint q = 0; q < 16; q++) dstW[q] = half4(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto mX = tX.slice<TK, TM>(int(g) * TK, row_base);
+            op.run(mX, tTileW, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        auto cOut = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), half>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                float v = cT[i] * p.scale_out;
+                if (p.flags & 1u) v = v / (1.0f + exp(-v));
+                cOut[i] = half(v);
+            }
+        }
+        if (row_base + TM <= M && col_base + TN <= N) {
+            auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Y, dextents<int32_t, 2>(N, M));
+            auto mY = tY.slice<TN, TM>(col_base, row_base);
+            cOut.store(mY);
+        } else {
+            auto tOut = tensor<threadgroup half, extents<int32_t, TN, TM>, tensor_inline>(tileW, extents<int32_t, TN, TM>());
+            cOut.store(tOut);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int local_m = int(tid >> 3), c_start = int(tid & 7) * 16, out_m = row_base + local_m;
+            if (out_m < M) for (int c = c_start; c < c_start + 16; c++) if (col_base + c < N) Y[size_t(out_m) * N + col_base + c] = tileW[local_m * TN + c];
+        }
+    }
+
+    kernel void q3_linear_nax_m16(
+        device half* X [[buffer(0)]],
+        device const uint* W [[buffer(1)]],
+        device const ushort* Scales [[buffer(2)]],
+        device const ushort* Biases [[buffer(3)]],
+        device half* Y [[buffer(4)]],
+        constant QLinearParams& p [[buffer(5)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]
+    ) {
+        constexpr int TM = 16, TN = 128, TK = 64;
+        const int M = int(p.M), N = int(p.N), K = int(p.K);
+        const uint bf = (p.flags >> 1) & 1u;
+        const int row_base = int(tgid.y) * TM, col_base = int(tgid.x) * TN;
+        if (row_base >= M || col_base >= N) return;
+
+        threadgroup half tileW[TN * TK];
+        auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X, dextents<int32_t, 2>(K, M));
+        auto tTileW = tensor<threadgroup half, extents<int32_t, TK, TN>, tensor_inline>(tileW, extents<int32_t, TK, TN>());
+
+        constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroups<4>> op;
+        auto mX0 = tX.slice<TK, TM>(0, row_base);
+        auto cT = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), float>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+        const uint packedK = (uint(K) * 3) >> 5;
+        const uint numGroups = uint(K) >> 6;
+        const int global_n = col_base + int(tid);
+        const bool valid_n = global_n < N;
+        threadgroup half4* dstW = (threadgroup half4*)(tileW + tid * TK);
+
+        for (uint g = 0; g < numGroups; g++) {
+            if (valid_n) {
+                half s = half(load_sb(Scales, size_t(global_n) * numGroups + g, bf));
+                half b = half(load_sb(Biases, size_t(global_n) * numGroups + g, bf));
+                device const uint* srcW = W + size_t(global_n) * packedK + g * 6;
+                half4 f[8];
+                unpack_q3_32(srcW[0], srcW[1], srcW[2], f);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 8; i++) dstW[i] = fma(f[i], s, b);
+                unpack_q3_32(srcW[3], srcW[4], srcW[5], f);
+                #pragma clang loop unroll(full)
+                for (uint i = 0; i < 8; i++) dstW[8 + i] = fma(f[i], s, b);
+            } else {
+                #pragma clang loop unroll(full)
+                for (uint q = 0; q < 16; q++) dstW[q] = half4(0);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto mX = tX.slice<TK, TM>(int(g) * TK, row_base);
+            op.run(mX, tTileW, cT);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        auto cOut = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), half>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                float v = cT[i] * p.scale_out;
+                if (p.flags & 1u) v = v / (1.0f + exp(-v));
+                cOut[i] = half(v);
+            }
+        }
+        if (row_base + TM <= M && col_base + TN <= N) {
+            auto tY = tensor<device half, dextents<int32_t, 2>, tensor_inline>(Y, dextents<int32_t, 2>(N, M));
+            auto mY = tY.slice<TN, TM>(col_base, row_base);
+            cOut.store(mY);
+        } else {
+            auto tOut = tensor<threadgroup half, extents<int32_t, TN, TM>, tensor_inline>(tileW, extents<int32_t, TN, TM>());
+            cOut.store(tOut);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const int local_m = int(tid >> 3), c_start = int(tid & 7) * 16, out_m = row_base + local_m;
+            if (out_m < M) for (int c = c_start; c < c_start + 16; c++) if (col_base + c < N) Y[size_t(out_m) * N + col_base + c] = tileW[local_m * TN + c];
+        }
+    }
+
+    kernel void q6_linear_nax_m16(
+        device half* X [[buffer(0)]],
+        device const uint* W [[buffer(1)]],
+        device const ushort* Scales [[buffer(2)]],
+        device const ushort* Biases [[buffer(3)]],
+        device half* Y [[buffer(4)]],
+        constant QLinearParams& p [[buffer(5)]],
+        uint2 tgid [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]]
+    ) {
+        constexpr int TM = 16, TN = 128, TK = 64;
+        const int M = int(p.M), N = int(p.N), K = int(p.K);
+        const uint bf = (p.flags >> 1) & 1u;
+        const int row_base = int(tgid.y) * TM, col_base = int(tgid.x) * TN;
+        if (row_base >= M || col_base >= N) return;
+
+        threadgroup half tileW[TN * TK];
+        auto tX = tensor<device half, dextents<int32_t, 2>, tensor_inline>(X, dextents<int32_t, 2>(K, M));
+        auto tTileW = tensor<threadgroup half, extents<int32_t, TK, TN>, tensor_inline>(tileW, extents<int32_t, TK, TN>());
+
+        constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc, execution_simdgroups<4>> op;
+        auto mX0 = tX.slice<TK, TM>(0, row_base);
+        auto cT = op.get_destination_cooperative_tensor<decltype(mX0), decltype(tTileW), float>();
+        #pragma clang loop unroll(full)
+        for (int i = 0; i < cT.get_capacity(); ++i) if (cT.is_valid_element(i)) cT[i] = 0.0f;
+
+        const uint packedK = (uint(K) * 3) >> 4;
+        const uint numGroups = uint(K) >> 6;
+        const int global_n = col_base + int(tid);
+        const bool valid_n = global_n < N;
+        threadgroup half4* dstW = (threadgroup half4*)(tileW + tid * TK);
+
+        for (uint g = 0; g < numGroups; g++) {
+            if (valid_n) {
+                half s = half(load_sb(Scales, size_t(global_n) * numGroups + g, bf));
+                half b = half(load_sb(Biases, size_t(global_n) * numGroups + g, bf));
+                device const uint* srcW = W + size_t(global_n) * packedK + g * 12;
+                #pragma clang loop unroll(full)
+                for (uint q = 0; q < 4; q++) {
+                    half4 f0, f1, f2, f3;
+                    unpack_q6_16(srcW[q * 3], srcW[q * 3 + 1], srcW[q * 3 + 2], f0, f1, f2, f3);
+                    dstW[q * 4 + 0] = fma(f0, s, b);
+                    dstW[q * 4 + 1] = fma(f1, s, b);
+                    dstW[q * 4 + 2] = fma(f2, s, b);
+                    dstW[q * 4 + 3] = fma(f3, s, b);
                 }
             } else {
                 #pragma clang loop unroll(full)

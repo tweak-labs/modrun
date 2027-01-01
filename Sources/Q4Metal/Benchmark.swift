@@ -173,7 +173,7 @@ public enum Q4BenchmarkAndVerify {
         let xPtr = xBuf.contents().bindMemory(to: Float16.self, capacity: M * K)
         for i in 0..<(M * K) { xPtr[i] = Float16(sin(Float(i) * 0.017) * 0.5) }
 
-        for bits in [4, 6] {
+        for bits in [3, 4, 6] {
             let qt = try SyntheticQwen4Builder.makeQuantized(ctx: ctx, outFeatures: N, inFeatures: K, bits: bits, groupSize: 64, seed: UInt64(bits * 101), fillRandom: true)
             let yM1 = try ctx.makeBuffer(length: N * 2)
             let yM4 = try ctx.makeBuffer(length: 4 * N * 2)
@@ -197,6 +197,12 @@ public enum Q4BenchmarkAndVerify {
                             let q: Float
                             if bits == 4 {
                                 q = Float((wPtr[n * packedK + (k >> 3)] >> ((k & 7) * 4)) & 0xF)
+                            } else if bits == 3 {
+                                let bp = k * 3
+                                let wi = bp >> 5, bo = bp & 31
+                                var v = (wPtr[n * packedK + wi] >> bo) & 0x7
+                                if bo > 29 { v |= (wPtr[n * packedK + wi + 1] << (32 - bo)) & 0x7 }
+                                q = Float(v)
                             } else {
                                 let bp = k * 6
                                 let wi = bp >> 5, bo = bp & 31
@@ -1608,10 +1614,10 @@ public enum Q4BenchmarkAndVerify {
                 bfErrs.append(maxErr)
             }
 
-            // Q8 and Q4 TM=16 vs M=1 reference (proves TM=16 NAX matches GEMV row-for-row!)
+            // Q8, Q6, Q4, Q3 TM=16 vs M=1 reference (proves TM=16 NAX matches GEMV row-for-row!)
             let yM1 = try ctx.makeBuffer(length: 16 * N * 2)
             var qErrs: [Float] = []
-            for bits in [8, 4] {
+            for bits in [8, 6, 4, 3] {
                 let qt = try SyntheticQwen4Builder.makeQuantized(ctx: ctx, outFeatures: N, inFeatures: K, bits: bits, groupSize: 64, seed: UInt64(bits * 77), fillRandom: true)
                 let cb = ctx.commandQueue.makeCommandBuffer()!
                 let enc = cb.makeComputeCommandEncoder()!
@@ -1626,8 +1632,8 @@ public enum Q4BenchmarkAndVerify {
                 for i in 0..<(8 * N) { maxErr = max(maxErr, abs(Float(p16[i]) - Float(p1[i]))) }
                 qErrs.append(maxErr)
             }
-            print(String(format: "  [PASS] TM=16 Metal 4 NAX verify (BF16 M8=%.5f M16=%.5f | Q8=%.5f | Q4=%.5f)", bfErrs[0], bfErrs[1], qErrs[0], qErrs[1]))
-            precondition(bfErrs[0] < 1.5e-2 && bfErrs[1] < 1.5e-2 && qErrs[0] < 5e-3 && qErrs[1] < 5e-3, "TM=16 NAX mismatch")
+            print(String(format: "  [PASS] TM=16 Metal 4 NAX verify (BF16 M8=%.5f M16=%.5f | Q8=%.5f | Q6=%.5f | Q4=%.5f | Q3=%.5f)", bfErrs[0], bfErrs[1], qErrs[0], qErrs[1], qErrs[2], qErrs[3]))
+            precondition(bfErrs[0] < 1.5e-2 && bfErrs[1] < 1.5e-2 && qErrs.allSatisfy { $0 < 5e-3 }, "TM=16 NAX mismatch")
         }
 
         // 2. GroupedDynamicCausalConv (phase 0 & phase 1) vs CPU reference
@@ -1953,6 +1959,44 @@ public enum Q4BenchmarkAndVerify {
         }
         precondition(rejectedQwenTap, "Undersized tapOut buffer in Qwen4Model.forward was NOT rejected!")
 
-        print("  [PASS] security_hardening (draft compat, OOB layer IDs, dup tools, config/Int.max traps, tapOut bounds, prompt injection, parser DoS caps, ring guard)")
+        // 9. Crafted zero-dimension / overflow-stride safetensors & non-64 groupSize must throw cleanly (no trap / GPU OOB)
+        let stSecDir = tmpSecDir.appendingPathComponent("bad-st")
+        try FileManager.default.createDirectory(at: stSecDir, withIntermediateDirectories: true)
+        let zeroDimHeader = #"{"w.weight":{"dtype":"U32","shape":[0,300000000000000000],"data_offsets":[0,0]},"w.scales":{"dtype":"BF16","shape":[0,1],"data_offsets":[0,0]},"w.biases":{"dtype":"BF16","shape":[0,1],"data_offsets":[0,0]}}"#
+        let hdrData = Data(zeroDimHeader.utf8)
+        var hdrLen = UInt64(hdrData.count).littleEndian
+        var stBlob = Data(bytes: &hdrLen, count: 8)
+        stBlob.append(hdrData)
+        stBlob.append(Data(count: 16))
+        try stBlob.write(to: stSecDir.appendingPathComponent("model.safetensors"))
+        let badStore = try ShardedSafetensors(directory: stSecDir, device: ctx.device)
+        var rejectedZeroDim = false
+        do {
+            _ = try badStore.quantized("w", spec: QuantizationSpec(groupSize: 64, bits: 3, mode: "affine"))
+        } catch {
+            rejectedZeroDim = true
+        }
+        precondition(rejectedZeroDim, "Zero-dimension overflow-stride safetensors header was NOT rejected!")
+
+        // Also reject groupSize=128 (unsupported by gs=64 GPU kernels)
+        let gs128Dir = tmpSecDir.appendingPathComponent("gs128-st")
+        try FileManager.default.createDirectory(at: gs128Dir, withIntermediateDirectories: true)
+        let gs128Header = #"{"w.weight":{"dtype":"U32","shape":[1,12],"data_offsets":[0,48]},"w.scales":{"dtype":"BF16","shape":[1,1],"data_offsets":[48,50]},"w.biases":{"dtype":"BF16","shape":[1,1],"data_offsets":[50,52]}}"#
+        let gsHdrData = Data(gs128Header.utf8)
+        var gsHdrLen = UInt64(gsHdrData.count).littleEndian
+        var gsBlob = Data(bytes: &gsHdrLen, count: 8)
+        gsBlob.append(gsHdrData)
+        gsBlob.append(Data(count: 64))
+        try gsBlob.write(to: gs128Dir.appendingPathComponent("model.safetensors"))
+        let gs128Store = try ShardedSafetensors(directory: gs128Dir, device: ctx.device)
+        var rejectedGS128 = false
+        do {
+            _ = try gs128Store.quantized("w", spec: QuantizationSpec(groupSize: 128, bits: 3, mode: "affine"))
+        } catch {
+            rejectedGS128 = true
+        }
+        precondition(rejectedGS128, "Unsupported groupSize=128 in ShardedSafetensors.quantized was NOT rejected!")
+
+        print("  [PASS] security_hardening (draft compat, OOB layer IDs, dup tools, config/Int.max traps, tapOut/zero-dim/gs=64 bounds, prompt injection, parser DoS caps, ring guard)")
     }
 }

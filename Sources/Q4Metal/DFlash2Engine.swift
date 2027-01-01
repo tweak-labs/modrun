@@ -220,7 +220,7 @@ public struct DFlash2Config: Sendable {
         try check(finalLogitSoftcapping.isFinite && finalLogitSoftcapping >= 0, "invalid final_logit_softcapping")
         if !isBF16 {
             for spec in [defaultQuant] + Array(layerQuantOverrides.values) {
-                try check(spec.bits == 4 || spec.bits == 6 || spec.bits == 8, "unsupported quantization bits: \(spec.bits)")
+                try check(spec.bits == 3 || spec.bits == 4 || spec.bits == 6 || spec.bits == 8, "unsupported quantization bits: \(spec.bits)")
                 try check(spec.groupSize == 64, "unsupported quantization group_size: \(spec.groupSize)")
             }
         }

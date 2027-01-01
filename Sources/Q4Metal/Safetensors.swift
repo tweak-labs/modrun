@@ -182,6 +182,9 @@ public final class MMapSafetensorsFile: @unchecked Sendable {
     /// otherwise copies into a 16-byte-aligned MTLBuffer and advises the OS to drop the source pages.
     public func alignedGPUTensor(_ name: String, device: MTLDevice) throws -> TensorView? {
         guard let e = entries[name] else { return nil }
+        guard e.byteLength > 0 && e.dataOffset < mappedLength else {
+            throw Q4MetalError.invalidModel("Empty or out-of-bounds GPU tensor \(name) (offset=\(e.dataOffset), bytes=\(e.byteLength))")
+        }
         if (e.dataOffset & 15) == 0 {
             return TensorView(buffer: buffer, offset: e.dataOffset, shape: e.shape, dtype: e.dtype)
         }
@@ -346,11 +349,18 @@ public final class ShardedSafetensors: @unchecked Sendable {
             throw Q4MetalError.invalidModel("Unexpected quantized weight rank for \(prefix): \(w.shape)")
         }
 
-        guard spec.bits == 4 || spec.bits == 6 || spec.bits == 8, spec.groupSize > 0 else {
-            throw Q4MetalError.invalidModel("Unsupported quant spec for \(prefix): bits=\(spec.bits) gs=\(spec.groupSize)")
+        guard numExperts > 0 && outF > 0 && packedIn > 0 else {
+            throw Q4MetalError.invalidModel("Zero/negative quantized dimensions for \(prefix): experts=\(numExperts), outF=\(outF), packedIn=\(packedIn)")
         }
-        let inF = (packedIn * 32) / spec.bits
-        guard inF > 0, inF % spec.groupSize == 0, s.shape.last == inF / spec.groupSize else {
+        guard spec.bits == 3 || spec.bits == 4 || spec.bits == 6 || spec.bits == 8, spec.groupSize == 64 else {
+            throw Q4MetalError.invalidModel("Unsupported quant spec for \(prefix): bits=\(spec.bits) gs=\(spec.groupSize) (requires bits in {3,4,6,8} and gs=64)")
+        }
+        let (totalBits, overflow) = packedIn.multipliedReportingOverflow(by: 32)
+        guard !overflow && totalBits % spec.bits == 0 else {
+            throw Q4MetalError.invalidModel("Packed width \(packedIn) invalid or overflows for bits=\(spec.bits) on \(prefix)")
+        }
+        let inF = totalBits / spec.bits
+        guard inF > 0, inF % 64 == 0, s.shape.last == inF / spec.groupSize else {
             throw Q4MetalError.invalidModel("Inconsistent group count for \(prefix): inF=\(inF) gs=\(spec.groupSize) scales=\(s.shape)")
         }
         return QuantizedTensor(

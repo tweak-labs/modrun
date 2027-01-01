@@ -4,7 +4,7 @@ import Q4Metal
 
 @main
 struct Q4MetalCLI {
-    static let version = "0.2.1"
+    static let version = "0.2.2"
 
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
