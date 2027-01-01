@@ -1,6 +1,6 @@
 import Foundation
 
-/// OpenAI-style function call returned by river. Clients execute the tool; river only speaks the protocol.
+/// OpenAI-style function call returned by modrun. Clients execute the tool; modrun only speaks the protocol.
 public struct ChatToolCall: Codable, Sendable {
     public let id: String
     public let name: String

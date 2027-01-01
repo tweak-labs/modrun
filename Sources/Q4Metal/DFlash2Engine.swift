@@ -1228,7 +1228,7 @@ public enum DFlash2Verify {
     }
 }
 
-// MARK: - Muse Glimmer + DFlash-2 Single-Request Generator (for `river run --draft`)
+// MARK: - Muse Glimmer + DFlash-2 Single-Request Generator (for `modrun run --draft`)
 
 public final class MuseGlimmerDFlash2Generator: @unchecked Sendable {
     public let target: MuseGlimmerModel

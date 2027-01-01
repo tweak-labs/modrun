@@ -48,12 +48,12 @@ public final class BatchRequest: @unchecked Sendable {
     }
 }
 
-/// Adaptive Iteration-Level Continuous Batching Scheduler for river (supports both Qwen4 and Muse Glimmer 1.5).
+/// Adaptive Iteration-Level Continuous Batching Scheduler for modrun (supports both Qwen4 and Muse Glimmer 1.5).
 /// - **Qwen4 Solo mode:** Automatically runs lossless All-GPU Chained Q8-MTP speculative decoding when MTP weights are loaded.
 /// - **Multi-request mode (Qwen4 & Muse Glimmer 1.5):** Seamlessly runs continuous batching via `forwardBatch` across active slots,
 ///   interleaving chunked prefills (`prefillChunkSize`) and prefix prompt caching so streaming clients never stall.
 public final class ContinuousBatchScheduler: @unchecked Sendable {
-    public let riverModel: RiverModel
+    public let modrunModel: ModrunModel
     public let tokenizer: Qwen4Tokenizer
     public let maxSlots: Int
     public let maxSeqLen: Int
@@ -63,7 +63,7 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
     public let usePrefixCache: Bool
     public let mtpDraftCount: Int
 
-    public var modelFamily: ModelFamily { riverModel.family }
+    public var modelFamily: ModelFamily { modrunModel.family }
 
     private let condition = NSCondition()
     private var pendingQueue: [BatchRequest] = []
@@ -141,7 +141,7 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
         mtpDraftCount: Int = 3
     ) throws {
         try self.init(
-            riverModel: .qwen4(model),
+            modrunModel: .qwen4(model),
             tokenizer: tokenizer,
             maxSlots: maxSlots,
             maxSeqLen: maxSeqLen,
@@ -154,7 +154,7 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
     }
 
     public init(
-        riverModel: RiverModel,
+        modrunModel: ModrunModel,
         tokenizer: Qwen4Tokenizer,
         maxSlots: Int = 4,
         maxSeqLen: Int = 8192,
@@ -168,7 +168,7 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
     ) throws {
         let clampedSlots = max(1, min(maxSlots, 8))
         let chunk = max(64, prefillChunkSize)
-        self.riverModel = riverModel
+        self.modrunModel = modrunModel
         self.tokenizer = tokenizer
         self.maxSlots = clampedSlots
         self.maxSeqLen = maxSeqLen
@@ -177,7 +177,7 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
         self.usePrefixCache = usePrefixCache
         self.mtpDraftCount = max(1, min(mtpDraftCount, 4))
 
-        switch riverModel {
+        switch modrunModel {
         case .qwen4(let model):
             if let d = dflashDraft {
                 try d.validateCompatibility(with: model)
@@ -275,7 +275,7 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
         let thread = Thread { [weak self] in
             self?.runLoop()
         }
-        thread.name = "river.scheduler.gpu"
+        thread.name = "modrun.scheduler.gpu"
         thread.qualityOfService = .userInitiated
         self.workerThread = thread
         thread.start()
@@ -302,7 +302,7 @@ public final class ContinuousBatchScheduler: @unchecked Sendable {
         guard request.promptTokens.count < maxSeqLen else {
             throw SchedulerError.invalidPrompt("Prompt length (\(request.promptTokens.count)) exceeds max context (\(maxSeqLen))")
         }
-        let vocab = Int32(riverModel.vocabSize)
+        let vocab = Int32(modrunModel.vocabSize)
         guard request.promptTokens.allSatisfy({ $0 >= 0 && $0 < vocab }) else {
             throw SchedulerError.invalidPrompt("Prompt contains out-of-range token ID")
         }

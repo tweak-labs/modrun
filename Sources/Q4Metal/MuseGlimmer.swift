@@ -1060,7 +1060,7 @@ public enum SyntheticMuseGlimmerBuilder {
     }
 }
 
-// MARK: - Single-Request Generator (for `river run`)
+// MARK: - Single-Request Generator (for `modrun run`)
 
 public final class MuseGlimmerGenerator: @unchecked Sendable {
     public let model: MuseGlimmerModel
@@ -1169,7 +1169,7 @@ public final class MuseGlimmerGenerator: @unchecked Sendable {
 
 // MARK: - Unified Model Handle
 
-public enum RiverModel: @unchecked Sendable {
+public enum ModrunModel: @unchecked Sendable {
     case qwen4(Qwen4Model)
     case museGlimmer(MuseGlimmerModel)
 
@@ -1215,7 +1215,7 @@ public enum RiverModel: @unchecked Sendable {
         }
     }
 
-    public static func load(directory: URL, ctx: MetalContext, kernels: Q4Kernels) throws -> RiverModel {
+    public static func load(directory: URL, ctx: MetalContext, kernels: Q4Kernels) throws -> ModrunModel {
         let family = try ModelFamily.detect(directory: directory)
         switch family {
         case .qwen4:

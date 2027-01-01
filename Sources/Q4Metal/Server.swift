@@ -80,7 +80,7 @@ public final class Q4OpenAIServer: @unchecked Sendable {
     public let defaultEffort: String
     public let allowCORSOrigin: String?
 
-    private let connectionQueue = DispatchQueue(label: "river.http.clients", attributes: .concurrent)
+    private let connectionQueue = DispatchQueue(label: "modrun.http.clients", attributes: .concurrent)
     private let connectionLimiter: DispatchSemaphore
 
     private static let maxHeaderBytes = 64 * 1024
@@ -148,7 +148,7 @@ public final class Q4OpenAIServer: @unchecked Sendable {
             throw Q4MetalError.invalidModel("Failed to listen on \(host):\(port)")
         }
 
-        print("river OpenAI API server listening on http://\(host):\(port)/v1")
+        print("modrun OpenAI API server listening on http://\(host):\(port)/v1")
         print("  Model: \(modelName) | Continuous Batching: \(scheduler.maxSlots) slots | Solo-MTP: \(scheduler.useSoloMTP ? "auto" : "off") | Max Ctx: \(scheduler.maxSeqLen) | Default reasoning_effort: \(defaultEffort)")
 
         // Graceful shutdown on SIGINT (Ctrl-C) / SIGTERM: unblock accept() and drain scheduler cleanly
@@ -165,7 +165,7 @@ public final class Q4OpenAIServer: @unchecked Sendable {
                 let curFD = fd
                 fd = -1
                 lock.unlock()
-                print("\nriver shutting down...")
+                print("\nmodrun shutting down...")
                 if curFD >= 0 {
                     Darwin.shutdown(curFD, SHUT_RDWR)
                     close(curFD)
@@ -182,7 +182,7 @@ public final class Q4OpenAIServer: @unchecked Sendable {
         }
 
         let state = ShutdownState(fd: serverFD)
-        let sigQueue = DispatchQueue(label: "river.http.signals")
+        let sigQueue = DispatchQueue(label: "modrun.http.signals")
         signal(SIGINT, SIG_IGN)
         signal(SIGTERM, SIG_IGN)
         let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: sigQueue)
@@ -292,7 +292,7 @@ public final class Q4OpenAIServer: @unchecked Sendable {
                     "id": modelName,
                     "object": "model",
                     "created": Int(Date().timeIntervalSince1970),
-                    "owned_by": "river"
+                    "owned_by": "modrun"
                 ]]
             ]
             if let data = try? JSONSerialization.data(withJSONObject: payload) {

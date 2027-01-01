@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "river",
+    name: "modrun",
     platforms: [
         .macOS(.v15)
     ],
     products: [
         .library(name: "Q4Metal", targets: ["Q4Metal"]),
-        .executable(name: "river", targets: ["q4metal-cli"])
+        .executable(name: "modrun", targets: ["q4metal-cli"])
     ],
     targets: [
         .target(

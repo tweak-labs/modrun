@@ -4,7 +4,7 @@ import Q4Metal
 
 @main
 struct Q4MetalCLI {
-    static let version = "0.2.2"
+    static let version = "0.3.0"
 
     static func main() {
         let args = Array(CommandLine.arguments.dropFirst())
@@ -12,7 +12,7 @@ struct Q4MetalCLI {
 
         switch command {
         case "-v", "--version", "version":
-            print("river \(version)")
+            print("modrun \(version)")
             return
         case "-h", "--help", "help":
             printUsage()
@@ -25,7 +25,7 @@ struct Q4MetalCLI {
             let ctx = try MetalContext()
             let caps = ctx.capabilities
             let ramGB = Double(caps.recommendedMaxWorkingSetSize) / (1024 * 1024 * 1024)
-            print("river \(version) — \(caps.name) | GPU Max Working Set: \(String(format: "%.1f GB", ramGB)) | Metal 4 NAX: \(caps.supportsMetal4)\n")
+            print("modrun \(version) — \(caps.name) | GPU Max Working Set: \(String(format: "%.1f GB", ramGB)) | Metal 4 NAX: \(caps.supportsMetal4)\n")
 
             let kernels = try Q4Kernels(ctx: ctx)
 
@@ -41,9 +41,9 @@ struct Q4MetalCLI {
                 guard args.count >= 2 else { printUsage(); exit(1) }
                 let dir = URL(fileURLWithPath: args[1])
                 let t0 = DispatchTime.now().uptimeNanoseconds
-                let riverModel = try RiverModel.load(directory: dir, ctx: ctx, kernels: kernels)
+                let modrunModel = try ModrunModel.load(directory: dir, ctx: ctx, kernels: kernels)
                 let sec = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e9
-                switch riverModel {
+                switch modrunModel {
                 case .qwen4(let model):
                     print(String(format: "Loaded %d-layer Qwen4 (%d-bit MLX) via zero-copy mmap in %.3fs! (MTP head: %@)",
                                  model.config.numHiddenLayers,
@@ -138,14 +138,14 @@ struct Q4MetalCLI {
 
         let dir = URL(fileURLWithPath: dirPath)
         let t0 = DispatchTime.now().uptimeNanoseconds
-        let riverModel = try RiverModel.load(directory: dir, ctx: ctx, kernels: kernels)
-        let tokenizer = try Qwen4Tokenizer(directory: dir, family: riverModel.family)
-        var sampling = SamplingParams.defaultParams(for: riverModel.family)
+        let modrunModel = try ModrunModel.load(directory: dir, ctx: ctx, kernels: kernels)
+        let tokenizer = try Qwen4Tokenizer(directory: dir, family: modrunModel.family)
+        var sampling = SamplingParams.defaultParams(for: modrunModel.family)
         if let t = tempOverride { sampling.temperature = t }
         if let p = topPOverride { sampling.topP = p }
         if let k = topKOverride { sampling.topK = k }
 
-        switch riverModel {
+        switch modrunModel {
         case .qwen4(let model):
             let draftModel: DFlash2Model? = try draftDirPath.map {
                 try DFlash2Model.load(directory: URL(fileURLWithPath: $0), ctx: ctx, kernels: kernels)
@@ -383,13 +383,13 @@ struct Q4MetalCLI {
         let maxCtx = maxCtxOverride ?? defaultContextLength(caps: ctx.capabilities, slots: maxSlots)
 
         let dir = URL(fileURLWithPath: dirPath)
-        let riverModel = try RiverModel.load(directory: dir, ctx: ctx, kernels: kernels)
-        let tokenizer = try Qwen4Tokenizer(directory: dir, family: riverModel.family)
+        let modrunModel = try ModrunModel.load(directory: dir, ctx: ctx, kernels: kernels)
+        let tokenizer = try Qwen4Tokenizer(directory: dir, family: modrunModel.family)
         let dflashDraft: DFlash2Model? = try draftDirPath.map {
             try DFlash2Model.load(directory: URL(fileURLWithPath: $0), ctx: ctx, kernels: kernels)
         }
         let scheduler = try ContinuousBatchScheduler(
-            riverModel: riverModel,
+            modrunModel: modrunModel,
             tokenizer: tokenizer,
             maxSlots: maxSlots,
             maxSeqLen: maxCtx,
@@ -411,8 +411,8 @@ struct Q4MetalCLI {
 
     private static func handleTrace(dirPath: String, ctx: MetalContext, kernels: Q4Kernels) throws {
         let dir = URL(fileURLWithPath: dirPath)
-        let riverModel = try RiverModel.load(directory: dir, ctx: ctx, kernels: kernels)
-        switch riverModel {
+        let modrunModel = try ModrunModel.load(directory: dir, ctx: ctx, kernels: kernels)
+        switch modrunModel {
         case .qwen4(let model):
             let cache = try Qwen4Cache(ctx: ctx, config: model.config, maxSeqLen: 128)
             let scratch = try Qwen4Scratchpad(ctx: ctx, config: model.config, maxBatch: 8, maxSeqLen: 128)
@@ -434,12 +434,12 @@ struct Q4MetalCLI {
 
     private static func printUsage() {
         print("""
-        river \(version) — Metal 4 inference engine by modrun (Qwen4 + Muse Glimmer 1.5)
+        modrun \(version) — Metal 4 inference engine by TweakLabs (Qwen4 + Muse Glimmer 1.5)
 
-        Usage: river <command> [options]
+        Usage: modrun <command> [options]
 
         Commands:
-          version                    Print river version (--version, -v)
+          version                    Print modrun version (--version, -v)
           all                        Run all CPU-vs-GPU self-tests + M5 Max 40-layer benchmark
           test                       Run numerical verification tests (Qwen4 + Muse Glimmer 1.5)
           bench                      Run M5 Max microbenchmarks + 40-layer Qwen4-35B-A3B benchmark

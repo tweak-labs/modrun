@@ -4,7 +4,7 @@ import Metal
 public enum Q4BenchmarkAndVerify {
     /// Runs exact CPU-reference vs Metal-GPU numerical verification for core Qwen4 kernels.
     public static func runSelfTests(ctx: MetalContext, kernels: Q4Kernels) throws {
-        print("=== river Numerical Self-Tests (CPU Reference vs M5 Max GPU) ===")
+        print("=== modrun Numerical Self-Tests (CPU Reference vs M5 Max GPU) ===")
         try testQ8SmallMAndNAX(ctx: ctx, kernels: kernels)
         try testQ8Int8NAX(ctx: ctx, kernels: kernels)
         try testQ4AndQ6Parity(ctx: ctx, kernels: kernels)
@@ -1473,7 +1473,7 @@ public enum Q4BenchmarkAndVerify {
 
         // Multi-threaded ContinuousBatchScheduler test for Muse Glimmer
         let tok = Qwen4Tokenizer(syntheticVocab: ["hello", "world"], family: .museGlimmer)
-        let scheduler = try ContinuousBatchScheduler(riverModel: .museGlimmer(model), tokenizer: tok, maxSlots: 4, maxSeqLen: 64, prefillChunkSize: 32)
+        let scheduler = try ContinuousBatchScheduler(modrunModel: .museGlimmer(model), tokenizer: tok, maxSlots: 4, maxSeqLen: 64, prefillChunkSize: 32)
         defer { scheduler.shutdown() }
 
         let group = DispatchGroup()
@@ -1759,7 +1759,7 @@ public enum Q4BenchmarkAndVerify {
 
         // 5. Qwen4 + DFlash-2 ContinuousBatchScheduler (solo DFlash-2 + concurrent fallback isolation)
         let qSched = try ContinuousBatchScheduler(
-            riverModel: .qwen4(qModel),
+            modrunModel: .qwen4(qModel),
             tokenizer: qTok,
             maxSlots: 2,
             maxSeqLen: 64,
@@ -1907,7 +1907,7 @@ public enum Q4BenchmarkAndVerify {
         _ = ToolCalling.parseMuseAtemToolCalls("<atem:invoke name=\"foo\"></atem:invoke>", tools: dupToolArr)
 
         // 7. Crafted negative/huge num_hidden_layers & Int32-overflow mask_token_id must throw cleanly (no trap/OOM)
-        let tmpSecDir = FileManager.default.temporaryDirectory.appendingPathComponent("river-sec-test-\(UUID().uuidString)")
+        let tmpSecDir = FileManager.default.temporaryDirectory.appendingPathComponent("modrun-sec-test-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tmpSecDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tmpSecDir) }
 
